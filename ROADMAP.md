@@ -20,6 +20,7 @@ One goal: French audiobooks that sound read, made on your own Mac, with an insta
 - Interface in French or English, following the browser's language
 - Starts without a Terminal window after install
 - Your own voice: record 15 seconds and have books read with it (Chatterbox), to be confirmed on a real Mac
+- PDF books: chapters from the bookmarks or the headings, without running heads, page numbers or footnotes
 
 ## Next
 

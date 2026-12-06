@@ -29,7 +29,7 @@ Next time, open **book2audio** from the Applications folder inside your home fol
 
 ## Use
 
-1. Drop your book: EPUB, AZW3 or MOBI, without DRM.
+1. Drop your book: EPUB, AZW3, MOBI or PDF, without DRM.
 2. Keep the whole book, or untick chapters.
 3. Click **Create the audiobook** and wait for the reading to end.
 
@@ -53,6 +53,7 @@ Voices, models, measured speeds, reading rules and the command line are in the [
 
 - Books bought on Amazon or Apple are DRM-protected and cannot be read.
 - Chapters come from the book's table of contents. A book that puts everything in one file gives one long chapter.
+- A PDF made of scanned pages has no text to read: run it through OCR first. See [PDF files](docs/guide.md#pdf-files) for how a PDF is read.
 - Footnote numbers and tables are skipped.
 
 ## Remove
