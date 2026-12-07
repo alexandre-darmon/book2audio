@@ -53,10 +53,34 @@ def test_run_book_reports_and_remembers_the_load(tmp_path, monkeypatch):
         return FakeSynth()
     monkeypatch.setattr(b, "make_synth", slow_load)
     seen = []
-    monkeypatch.setattr(b.REPORT, "loading", lambda seconds, tracker: seen.append((seconds, tracker.seconds_left())))
+    monkeypatch.setattr(b.REPORT, "loading", lambda seconds, tracker, ready=False: seen.append((seconds, tracker.seconds_left(), ready)))
     book = b.Book("Test", "", "fr", [b.Chapter("Un", ["Une phrase. " * 80])])
     args = argparse.Namespace(model="pocket", lang_code=None, speed=1.0, format="wav", no_titles=False, plain=False,
                               no_m4b=True, iphone=False)
     b.run_book(book, [1], "fr", args, tmp_path / "out")
     assert seen and seen[0][0] is None and seen[0][1] > 0          # first load: no load time known, book time from the known speed
     assert json.loads((tmp_path / "load.json").read_text())["pocket"] >= 1
+    assert not seen[0][2]
+
+    # The same model again, already in memory: nothing to load, only the book's time is shown.
+    monkeypatch.setattr(b, "synth_key", lambda args, language: "kept")
+    monkeypatch.setattr(b, "_synth_cache", {"kept": FakeSynth()})
+    seen.clear()
+    b.run_book(book, [1], "fr", args, tmp_path / "again")
+    assert seen[0][0] is None and seen[0][2] is True
+
+
+def test_load_time_follows_shorter_loads_at_once(tmp_path, monkeypatch):
+    monkeypatch.setattr(b, "LOAD_FILE", tmp_path / "load.json")
+    b.save_load_time("voxtral", 300)                  # a first use that downloaded and installed
+    b.save_load_time("voxtral", 20)
+    assert b.load_times()["voxtral"] == 20
+    b.save_load_time("voxtral", 30)                   # one slower load only moves it halfway
+    assert b.load_times()["voxtral"] == 25
+
+
+def test_page_says_starting_when_the_model_is_already_loaded():
+    report = b.WebReport()
+    report.plan([{"n": 1, "title": "One", "chars": 900, "done": False}])
+    report.loading(None, b.Tracker(9_000, speed=1.0), ready=True)
+    assert report.waiting_for_model()["model_ready"] is True

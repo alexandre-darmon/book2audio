@@ -889,10 +889,14 @@ class Report:
     def plan(self, chapters: list[dict]) -> None:
         """Called once per book with its chapters: {n, title, chars, done}."""
 
-    def loading(self, seconds: float | None, tracker: "Tracker") -> None:
-        """Called before the voice model of a book is loaded, with how long it took last time, if known."""
+    def loading(self, seconds: float | None, tracker: "Tracker", ready: bool = False) -> None:
+        """Called before a book is read: how long its voice model took to load last time, if known,
+        or ready=True when the model is already loaded."""
         book = tracker.seconds_left()
-        if seconds or book:
+        if ready:
+            if book:
+                print(f"About {fmt_duration(book)} for the book.")
+        elif seconds or book:
             print("Getting the voice model ready" + (f", about {fmt_seconds(seconds)}" if seconds else "")
                   + (f". About {fmt_duration(book)} for the book." if book else "."))
 
@@ -970,6 +974,9 @@ class Tracker:
 REPORT = Report()
 
 
+DOWNLOADED: set[str] = set()      # models downloaded in this run: their load time says nothing about the next one
+
+
 def load_local_first(model_id: str, load_model):
     """Models are kept on disk after the first download (~/.cache/huggingface).
     When a copy is there, load it without contacting Hugging Face at all."""
@@ -977,6 +984,7 @@ def load_local_first(model_id: str, load_model):
     snapshots = root / ("models--" + model_id.replace("/", "--")) / "snapshots"
     if not (Path(model_id).exists() or any(snapshots.glob("*/*"))):
         REPORT.log("First use of this model: downloading it once, it is then kept on this Mac.")
+        DOWNLOADED.add(model_id)
         return load_model(model_id)
     try:
         import huggingface_hub.constants as hub
@@ -1473,7 +1481,10 @@ def load_times() -> dict:
 
 def save_load_time(model: str, seconds: float) -> None:
     known = load_times()
-    known[model] = round(seconds)
+    # A shorter load replaces the last one at once (a first use also installed and downloaded);
+    # a longer one only moves it halfway, so one slow load does not spoil the next estimate.
+    old = known.get(model)
+    known[model] = round(seconds if old is None or seconds < old else (old + seconds) / 2)
     try:
         LOAD_FILE.parent.mkdir(parents=True, exist_ok=True)
         LOAD_FILE.write_text(json.dumps(known))
@@ -2003,11 +2014,13 @@ def run_book(book: Book, selection: list[int], language: str, args, out_dir: Pat
     audio_seconds = 0.0
     loaded = synth_key(args, language) in _synth_cache
     if todo:
-        REPORT.loading(0 if loaded else load_times().get(model), tracker)
+        REPORT.loading(None if loaded else load_times().get(model), tracker, ready=loaded)
+    DOWNLOADED.clear()
     with keep_awake():
         synth = make_synth(args, language) if todo else None
-        if todo and not loaded:
-            save_load_time(model, time.time() - started)     # shown the next time this model loads
+        reading_from = time.time()
+        if todo and not loaded and not DOWNLOADED:
+            save_load_time(model, reading_from - started)    # shown the next time this model loads
         for n in todo:
             chapter = book.chapters[n - 1]
             REPORT.log(f"[{n}/{len(book.chapters)}] {chapter.title}")
@@ -2023,7 +2036,8 @@ def run_book(book: Book, selection: list[int], language: str, args, out_dir: Pat
     if audio_seconds:
         REPORT.log(f"Done: {fmt_duration(audio_seconds)} of audio in {fmt_duration(elapsed)} ({audio_seconds / max(elapsed, 1):.1f}x real time).")
         if audio_seconds > 120:                      # long enough to be a fair measure of this machine
-            save_speed(args.model or default_model(language), audio_seconds / max(elapsed, 1))
+            # the reading pace alone: the model load is shown, and counted, on its own
+            save_speed(model, audio_seconds / max(time.time() - reading_from, 1))
     # The audiobook holds every chapter finished so far, from this run and earlier ones.
     done = [(c.title, chapter_target(out_dir, n, c, fmt)) for n, c in enumerate(book.chapters, 1)
             if chapter_target(out_dir, n, c, fmt).exists()]
@@ -2458,7 +2472,7 @@ const WORDS = { ...MODELS_FR,
   "The audiobook is the .m4b file in its folder.":"Le livre audio est le fichier .m4b dans son dossier.",
   "Everything in the queue has been read.":"Toute la file d'attente a été lue.", "The queue is finished.":"La file d'attente est terminée.",
   "Working":"En cours", "Stopped on an error":"Arrêté sur une erreur", "Getting the voice model ready...":"Préparation du modèle de voix...",
-  "Getting the voice model ready, almost done...":"Préparation du modèle de voix, presque prêt...",
+  "Starting the reading...":"Début de la lecture...",
   "Getting ready":"Préparation", "Preview":"Aperçu", "Comparing models":"Comparaison des modèles", "Creating voice samples":"Création des échantillons de voix",
   "Creating a voice sample":"Création d'un échantillon de voix", "Finishing":"Finalisation", "finishing":"Finalisation",
   "Estimating the time left...":"Estimation du temps restant...", "estimating the time left...":"Estimation du temps restant...",
@@ -2728,9 +2742,10 @@ function showQueue(s) {
 const hm = secs => { const m = Math.max(1, Math.round(secs / 60)); return m < 60 ? `${m} min` : `${Math.floor(m / 60)} h ${String(m % 60).padStart(2, "0")} min`; };
 const clock = secs => { const d = new Date(Date.now() + 1000 * secs); return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`; };
 function loadingText(s) {                             // two sentences, each translated on its own
-  const load = s.load_left, model = load == null ? "Getting the voice model ready..."
-    : load < 3 ? "Getting the voice model ready, almost done..."
-    : `Getting the voice model ready, about ${load < 60 ? Math.round(load) + " s" : hm(load)}...`;
+  // counted down in steps of 10 s, so the panel, read aloud as it changes, does not speak every second
+  const load = s.load_left, model = s.model_ready ? "Starting the reading..."
+    : load == null || load < 5 ? "Getting the voice model ready..."
+    : `Getting the voice model ready, about ${load < 60 ? Math.max(10, Math.round(load / 10) * 10) + " s" : hm(load)}...`;
   const parts = [document.createTextNode(model)];
   if (s.book_left != null) {
     const end = (load || 0) + s.book_left;
@@ -2748,8 +2763,9 @@ function showNow(s) {
   const cover = s.book_id && (s.queue.find(q => q.id === s.book_id) || {}).cover ? "/cover?id=" + s.book_id : "";
   $("nowcover").classList.toggle("hide", !cover); $("nowph").classList.toggle("hide", !!cover); if (cover && !$("nowcover").src.endsWith(cover)) $("nowcover").src = cover;
   $("pct").innerHTML = reading ? `${s.percent}<small>%</small>` : "";
-  if (reading || !s.running) $("left").textContent = reading ? s.left.replace(/^about/, "About") : "";
-  else $("left").replaceChildren(...loadingText(s));
+  if (reading || !s.running) { $("left").textContent = reading ? s.left.replace(/^about/, "About") : ""; delete $("left").dataset.en; }
+  else { const parts = loadingText(s), text = parts.map(n => n.textContent).join("");
+    if ($("left").dataset.en !== text) { $("left").dataset.en = text; $("left").replaceChildren(...parts); } }
   document.title = reading ? `${s.percent}% ${s.title || "book2audio"}` : "book2audio";
   const box = $("segs"); box.classList.toggle("hide", segs.length < 2);
   if (box.children.length !== segs.length) box.innerHTML = segs.map(() => "<div><i></i></div>").join("");
@@ -2874,6 +2890,7 @@ class WebReport(Report):
         self.load_s: float | None = None   # how long the voice model took to load last time
         self.load_t0 = 0.0                 # when it started loading; 0 when nothing is loading
         self.book_s: float | None = None   # time to read the book once the model is ready
+        self.model_ready = False           # the model was already loaded, for the book before
         self.current = ""
         self.kind = ""                     # "Book 1 of 3", "Preview", "Comparing models"
         self.title = ""                    # the book being read
@@ -2889,8 +2906,8 @@ class WebReport(Report):
         print(message)
         self.lines = (self.lines + [message])[-200:]
 
-    def loading(self, seconds: float | None, tracker: Tracker) -> None:
-        self.load_s, self.load_t0, self.book_s = seconds, time.time(), tracker.seconds_left()
+    def loading(self, seconds: float | None, tracker: Tracker, ready: bool = False) -> None:
+        self.load_s, self.load_t0, self.book_s, self.model_ready = seconds, time.time(), tracker.seconds_left(), ready
         self.percent = tracker.percent
 
     def waiting_for_model(self) -> dict:
@@ -2898,7 +2915,7 @@ class WebReport(Report):
         if not self.load_t0 or self.total:
             return {}
         return {"load_left": None if self.load_s is None else max(0.0, self.load_s - (time.time() - self.load_t0)),
-                "book_left": self.book_s}
+                "book_left": self.book_s, "model_ready": self.model_ready}
 
     def plan(self, chapters: list[dict]) -> None:
         self.load_t0 = 0.0
