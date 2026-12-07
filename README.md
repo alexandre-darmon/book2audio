@@ -5,7 +5,7 @@
   </picture>
 </p>
 
-book2audio turns an ebook into an audiobook on your Mac. It detects the book's language and picks the most natural voice your Mac can run. Free and open source. Nothing leaves your Mac.
+book2audio turns an ebook or a PDF into an audiobook on your Mac. It detects the book's language and picks the most natural voice your Mac can run. Free and open source. Nothing leaves your Mac.
 
 <p align="center"><img src="assets/demo.gif" alt="Dropping a book, clicking Create the audiobook, and the finished audiobook in the list" width="820"></p>
 <p align="center"><sub>Demo with a test book, sped up. A real book takes from about a third of its listening time to longer than it, depending on your Mac.</sub></p>
@@ -47,7 +47,7 @@ Leave "Also send it to my iPhone (iCloud Drive)" ticked. The audiobook appears i
 - **Interface.** In French when your browser is in French, in English otherwise.
 - **Licences.** The code is MIT. The default voice model, Voxtral, is for non-commercial use (CC BY-NC 4.0).
 
-Voices, models, measured speeds, reading rules and the command line are in the [guide](docs/guide.md). What comes next is in the [roadmap](ROADMAP.md).
+Voices, models, measured speeds, reading rules, PDF files and the command line are in the [guide](docs/guide.md). What comes next is in the [roadmap](ROADMAP.md).
 
 ## Limits
 

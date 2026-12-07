@@ -125,6 +125,10 @@ book2audio book.pdf --list              # a PDF works the same way
 
 Options: `--model kokoro|voxtral|voxtral-4bit|pocket|kyutai|<hugging face id>`, `--voice`, `--lang fr|en|en-gb`, `--speed 1.1`, `--format mp3`, `--no-titles`, `--no-m4b`, `--min-chars 500`, `-o <folder>`.
 
+## Tests
+
+`pip install pypdfium2 mobi beautifulsoup4 imageio-ffmpeg soundfile numpy pytest reportlab`, then `python -m pytest tests`. The tests read PDF and EPUB books made on the spot, so they run on any computer, without a Mac or a voice model. GitHub runs them on every push.
+
 ## How it works
 
 One file, `book2audio.py`, in six steps: read the EPUB and its table of contents (or the PDF, its bookmarks and its layout), cut the text into sentences-sized passages, read each passage with the model through [mlx-audio](https://github.com/Blaizzy/mlx-audio), add short silences between sentences and paragraphs, encode each chapter with ffmpeg, then join the chapters into one `.m4b`.
