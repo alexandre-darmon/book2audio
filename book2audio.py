@@ -7,13 +7,14 @@
 #   "mistral-common[audio]; sys_platform == 'darwin' and platform_machine == 'arm64'",   # needed by Voxtral
 #   "en-core-web-sm @ https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.8.0/en_core_web_sm-3.8.0-py3-none-any.whl ; sys_platform == 'darwin' and platform_machine == 'arm64'",   # Kokoro's English needs it, and cannot fetch it by itself
 #   "mobi",                    # reads Kindle files (AZW3, MOBI) without Calibre
+#   "pypdfium2>=5",            # reads PDF files: text, where it sits on the page, bookmarks
 #   "beautifulsoup4",
 #   "imageio-ffmpeg",          # brings its own ffmpeg, so nothing else has to be installed
 #   "soundfile",
 #   "numpy",
 # ]
 # ///
-"""book2audio: turn an ebook (EPUB, AZW3 or MOBI without DRM) into one audio
+"""book2audio: turn an ebook (EPUB, AZW3, MOBI or PDF without DRM) into one audio
 file per chapter, using a local text-to-speech model on Apple Silicon.
 
     uv run book2audio.py book.epub --list        # see the chapters
@@ -23,6 +24,7 @@ file per chapter, using a local text-to-speech model on Apple Silicon.
 from __future__ import annotations
 
 import argparse
+import ctypes
 import json
 import os
 import posixpath
@@ -368,6 +370,335 @@ def to_epub(path: Path, workdir: Path) -> Path:
         hint = " The file is DRM-protected: Calibre cannot open it." if "DRM" in result.stdout + result.stderr else ""
         sys.exit(f"Calibre could not convert this file.{hint}\n{result.stderr[-500:]}")
     return out
+
+
+# ---- PDF: the text has no paragraphs and no chapters, only lines placed on pages ----
+PDF_HEADING = re.compile(r"^(?:(?:chapitre|chapter|partie|part|livre|book|cap[íi]tulo|capitolo|kapitel|hoofdstuk)\s+"
+                         r"(?:[IVXLC]+|\d+|premi[eè]re?|un|une|deux|trois|one|two|three)\b|prologue|[ée]pilogue|epilogue|"
+                         r"pr[ée]face|preface|introduction|avant-propos|postface|conclusion|foreword|afterword)", re.I)
+# A word cut at the end of a line keeps its hyphen when the second part is one of these: "répondit-elle", "peut-être".
+KEEP_HYPHEN = {"il", "ils", "elle", "elles", "on", "je", "tu", "nous", "vous", "le", "la", "les", "lui", "leur", "leurs",
+               "moi", "toi", "en", "y", "ce", "là", "ci", "t", "même", "mêmes", "être", "dire", "delà", "dessus", "dessous",
+               "deçà", "huit", "neuf", "dix", "sept", "six", "cinq", "quatre", "trois", "deux", "vingt", "cents"}
+STOPWORDS = {
+    "fr": "le la les des est une dans que qui pas pour sur avec il elle nous vous ce cette mais au aux du était sont",
+    "en": "the and of to is was that with for his her you not but had they this have from which were",
+    "es": "el los las que del por una con para está pero como más sus muy fue era ella también",
+    "de": "der die das und ist nicht ein eine mit den dem sich auch auf für war ich sie",
+    "it": "il che di della non per una sono con gli nel anche come più questo era delle",
+    "pt": "os que não uma com para por mais como mas foi ele ela são também uma muito",
+    "nl": "de het een van en niet dat is op te zijn met voor maar ook die",
+}
+
+
+def guess_language(text: str) -> str:
+    """The language of a text that came without any: its script, then its most common little words."""
+    sample = text[:200_000]
+    scripts = {"hi": r"[ऀ-ॿ]", "ar": r"[؀-ۿ]", "ja": r"[぀-ヿ]", "zh": r"[一-鿿]"}
+    counts = {lang: len(re.findall(pattern, sample)) for lang, pattern in scripts.items()}
+    if max(counts.values()) > len(sample) / 10:
+        return "ja" if counts["ja"] > len(sample) / 50 else max(counts, key=counts.get)
+    words = re.findall(r"[^\W\d_]+", sample.lower())
+    scores = {lang: 0 for lang in STOPWORDS}
+    sets = {lang: set(w.split()) for lang, w in STOPWORDS.items()}
+    for word in words:
+        for lang, stop in sets.items():
+            if word in stop:
+                scores[lang] += 1
+    best = max(scores, key=scores.get)
+    return best if scores[best] else "en"
+
+
+@dataclass(eq=False)
+class PdfLine:
+    page: int
+    text: str
+    x0: float = 0.0
+    x1: float = 0.0
+    y: float = 0.0              # baseline, from the bottom of the page
+    size: float = 0.0
+
+
+def _pdf_lines(pdf, raw) -> tuple[list[list[PdfLine]], list[tuple[float, float]]]:
+    """Every line of every page, with where it sits and its font size."""
+    pages, sizes = [], []
+    for i in range(len(pdf)):
+        page = pdf[i]
+        sizes.append(tuple(page.get_size()))
+        tp = page.get_textpage()
+        text = tp.get_text_range()
+        placed = len(text) == tp.count_chars()      # characters outside the BMP would shift the positions
+        lines = []
+        for m in re.finditer(r"[^\r\n]+", text):
+            line = m.group()
+            if not line.strip():
+                continue
+            if not placed:
+                lines.append(PdfLine(i, line))
+                continue
+            first = m.start() + len(line) - len(line.lstrip())
+            last = m.start() + len(line.rstrip()) - 1
+            size = max(raw.FPDFText_GetFontSize(tp, first), raw.FPDFText_GetFontSize(tp, (first + last) // 2))
+            # footnote marks: digits set smaller than the line around them
+            kept = [ch for k, ch in enumerate(line) if not (ch.isdigit() or ch in "*†‡")
+                    or raw.FPDFText_GetFontSize(tp, m.start() + k) >= 0.8 * size]
+            x, y = ctypes.c_double(), ctypes.c_double()
+            raw.FPDFText_GetCharOrigin(tp, first, ctypes.byref(x), ctypes.byref(y))
+            right = tp.get_charbox(last)[2]
+            lines.append(PdfLine(i, "".join(kept), x.value, right, y.value, round(size * 2) / 2))
+        tp.close()
+        page.close()
+        pages.append(lines)
+    return pages, sizes
+
+
+def _pdf_text(line: str) -> str:
+    # PDFium joins a word cut at the end of a line and marks the cut: "enve￾loppe", but "répondit￾elle"
+    line = re.sub(r"[\x02￾]\s*([^\W\d_]*)", lambda m: ("-" if m.group(1).lower() in KEEP_HYPHEN else "") + m.group(1), line)
+    for lig, plain in (("ﬀ", "ff"), ("ﬁ", "fi"), ("ﬂ", "fl"), ("ﬃ", "ffi"), ("ﬄ", "ffl"), ("ﬅ", "st"), ("ﬆ", "st")):
+        line = line.replace(lig, plain)
+    return re.sub(r"[\x00-\x08\x0b-\x1f]", "", line)
+
+
+def _pdf_render_cover(page) -> bytes:
+    """The first page as a JPEG, through the ffmpeg that comes with the app."""
+    ffmpeg = ffmpeg_exe()
+    if not ffmpeg:
+        return b""
+    scale = 1000 / max(page.get_size()[0], 1)
+    image = page.render(scale=scale, rev_byteorder=True).to_numpy()[:, :, :3]
+    h, w = image.shape[:2]
+    result = subprocess.run([ffmpeg, "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{w}x{h}", "-i", "-",
+                             "-frames:v", "1", "-c:v", "mjpeg", "-q:v", "3", "-f", "image2pipe", "-"],
+                            input=image.tobytes(), capture_output=True)
+    return result.stdout if result.returncode == 0 else b""
+
+
+def read_pdf(path: Path, min_chars: int = 500) -> Book:
+    """A PDF book: drop running heads, page numbers and footnotes, glue lines back into paragraphs,
+    and find the chapters in the PDF's bookmarks, or in its headings when it has none."""
+    try:
+        import pypdfium2 as pdfium
+        import pypdfium2.raw as raw
+    except ImportError:
+        sys.exit("Reading PDF files needs the pypdfium2 package. Update book2audio, or run:  uv tool install --force book2audio")
+    try:
+        pdf = pdfium.PdfDocument(str(path))
+    except pdfium.PdfiumError as e:
+        locked = "password" in str(e).lower()
+        sys.exit(f"{path.name} is password-protected and cannot be read." if locked else f"{path.name} is not a readable PDF file ({e}).")
+    pages, page_sizes = _pdf_lines(pdf, raw)
+    for lines in pages:
+        for line in lines:
+            line.text = _pdf_text(line.text)
+    everything = [line for lines in pages for line in lines]
+    if sum(len(line.text) for line in everything) < 200 * max(1, min(len(pages), 5)):
+        sys.exit(f"{path.name} has no text to read aloud: its pages are scanned images. Run it through OCR first.")
+    placed = any(line.size for line in everything)
+
+    # The size of the body text, and the usual distance between two of its lines.
+    weight: dict[float, int] = {}
+    for line in everything:
+        weight[line.size] = weight.get(line.size, 0) + len(line.text)
+    body = max(weight, key=weight.get) or 10.0
+    gaps = sorted(a.y - b.y for lines in pages for a, b in zip(lines, lines[1:])
+                  if a.size == b.size == body and 0.8 * body < a.y - b.y < 3 * body)
+    leading = gaps[len(gaps) // 2] if gaps else 1.2 * body
+
+    def numbered(text: str) -> bool:                 # a page number, alone or dressed up
+        return bool(re.fullmatch(r"[-–—\s]*(?:page\s*)?(?:\d{1,4}|[ivxlc]{1,7})(?:\s*/\s*\d+)?[-–—\s]*", text.strip(), re.I))
+
+    # Running heads and page numbers: the outermost lines of a page that repeat, or carry only a number.
+    if placed:
+        def shape(text: str) -> str:
+            return re.sub(r"[\d\s]+", " ", text.lower()).strip()
+        margins: dict[int, list[PdfLine]] = {}
+        for i, lines in enumerate(pages):
+            height = page_sizes[i][1]
+            by_y = sorted(lines, key=lambda l: -l.y)
+            margins[i] = [l for l in by_y[:2] if l.y > 0.85 * height] + [l for l in by_y[-2:] if l.y < 0.15 * height]
+        seen: dict[str, int] = {}
+        for found in margins.values():
+            for s in {shape(l.text) for l in found}:
+                seen[s] = seen.get(s, 0) + 1
+        for i, lines in enumerate(pages):
+            others = [l for l in lines if l not in margins[i]]
+            drop = []
+            for l in margins[i]:
+                gap = min((abs(l.y - o.y) for o in others), default=float("inf")) / leading
+                small = l.size < 0.93 * body
+                title = PDF_HEADING.match(l.text.strip()) and not small    # a chapter that starts at the top of the page
+                if numbered(l.text) or (l.size <= 1.05 * body and len(l.text) < 90 and not title
+                                        and (small or gap > 1.8 or (gap > 1.2 and seen.get(shape(l.text), 0) >= 3))):
+                    drop.append(l)
+            # Footnotes: small lines at the bottom of the page, under a gap or starting with their number.
+            rest = sorted((l for l in lines if l not in drop), key=lambda l: -l.y)
+            notes = []
+            for l in reversed(rest):
+                if l.size >= 0.93 * body or l.y > 0.4 * page_sizes[i][1]:
+                    break
+                notes.insert(0, l)
+            if notes:
+                above = rest[len(rest) - len(notes) - 1] if len(rest) > len(notes) else None
+                if re.match(r"\s*[\d*†‡]", notes[0].text) or (above and above.y - notes[0].y > 1.5 * leading):
+                    drop += notes
+            pages[i] = [l for l in lines if l not in drop]
+    else:
+        pages = [[l for l in lines if not numbered(l.text)] for lines in pages]
+
+    # A table of contents page is not read aloud: most of its lines end with a page number.
+    def contents_page(lines: list[PdfLine]) -> bool:
+        ending = [l for l in lines if re.search(r"\D[\s.…]\s*\d{1,4}$", l.text.strip())]
+        return len(ending) >= 3 and len(ending) >= 0.5 * len(lines)
+    skipped = {i for i, lines in enumerate(pages) if contents_page(lines)}
+
+    # Lines back into paragraphs.
+    def edges(lines: list[PdfLine], line: PdfLine) -> tuple[float, float]:
+        column = [l for l in lines if l.size == body and l.x0 < line.x1 and l.x1 > line.x0] or [line]
+        lefts, rights = sorted(l.x0 for l in column), sorted(l.x1 for l in column)
+        return lefts[len(lefts) // 5], rights[len(rights) * 9 // 10]
+
+    paragraphs: list[tuple[int, float, list[PdfLine]]] = []   # (page, y of the first line, lines)
+    previous: PdfLine | None = None
+    for i, lines in enumerate(pages):
+        if i in skipped:
+            previous = None
+            continue
+        for line in lines:
+            new = previous is None
+            if previous is not None and placed:
+                left, right = edges(lines, line)
+                p_left, p_right = edges(pages[previous.page], previous)
+                centered = previous.x0 > p_left + 2 * body and previous.x1 < p_right - 2 * body
+                new = (abs(line.size - previous.size) > 0.15 * body
+                       or (line.page == previous.page and previous.y - line.y > 1.4 * leading)
+                       or line.x0 > left + 0.6 * body
+                       or centered
+                       or (p_right - previous.x1 > 2 * body and re.search(r"[.!?…:»\"”)]$", previous.text.rstrip()) is not None))
+                if (len(previous.text.strip()) == 1 and previous.size > 1.5 * body and line.text[:1].islower()):
+                    new = False                      # a drop cap: "L" then "e matin"
+            elif previous is not None:
+                new = re.search(r"[.!?…:»\"”]$", previous.text.rstrip()) is not None and len(previous.text) < 60
+            if new:
+                paragraphs.append((i, line.y, [line]))
+            else:
+                paragraphs[-1][2].append(line)
+            previous = line
+
+    def joined(lines: list[PdfLine]) -> str:
+        text = lines[0].text.strip()
+        for line in lines[1:]:
+            part = line.text.strip()
+            word = re.match(r"[^\W\d_]+", part)
+            if re.search(r"[^\W\d_]-$", text) and word and part[:1].islower():
+                # a word cut at the end of the line: "exem-" "ple", but "répondit-" "elle"
+                text = text + part if word.group().lower() in KEEP_HYPHEN else text[:-1] + part
+            elif re.search(r"\S[-/]$", text):
+                text += part                         # "1914-" "1918", "http://" "..."
+            elif text == lines[0].text.strip() and len(text) == 1 and lines[0].size > 1.5 * body and part[:1].islower():
+                text += part                         # a drop cap: "L" "e matin"
+            else:
+                text += " " + part
+        return _clean(text)
+
+    blocks = []                                       # (page, y, text, heading)
+    ends = []                                         # the page each block ends on
+    for page, y, lines in paragraphs:
+        text = joined(lines)
+        if not text:
+            continue
+        big = placed and min(l.size for l in lines) >= 1.2 * body and len(text) <= 150
+        named = len(text) <= 60 and bool(PDF_HEADING.match(text)) and len(lines) <= 2
+        blocks.append((page, y, text, big or named))
+        ends.append(lines[-1].page)
+
+    # Chapters: the bookmarks when there are some, otherwise the headings found in the text.
+    starts: list[tuple[int, float, str]] = []         # (page, y of the top of the chapter, title)
+    for mark in pdf.get_toc(max_depth=2):
+        dest = mark.get_dest()
+        if dest is None:
+            action = raw.FPDFBookmark_GetAction(mark)
+            dest = pdfium.PdfDest(raw.FPDFAction_GetDest(pdf, action), pdf=pdf) if action and raw.FPDFAction_GetDest(pdf, action) else None
+        index = dest.get_index() if dest is not None else None
+        title = _clean(mark.get_title() or "")
+        if index is None or not title or not 0 <= index < len(pages):
+            continue
+        top = float("inf")
+        if dest is not None:
+            has = [ctypes.c_int() for _ in range(3)]
+            where = [ctypes.c_float() for _ in range(3)]
+            if raw.FPDFDest_GetLocationInPage(dest, *[ctypes.byref(h) for h in has], *[ctypes.byref(w) for w in where]) and has[1].value:
+                top = where[1].value + 0.3 * body
+        starts.append((index, top, title))
+    starts.sort(key=lambda s: (s[0], -s[1]))
+
+    chapters: list[Chapter] = []
+    if len(starts) >= 2:
+        current = -1
+        lead_in: list[str] = []
+        for page, y, text, heading in blocks:
+            while current + 1 < len(starts) and (starts[current + 1][0], -starts[current + 1][1]) <= (page, -y):
+                current += 1
+                chapters.append(Chapter(starts[current][2]))
+            if current < 0:
+                lead_in.append(text)
+                continue
+            chapter = chapters[-1]
+            title_words = set(re.findall(r"\w+", chapter.title.lower()))
+            if not chapter.paragraphs and heading and set(re.findall(r"\w+", text.lower())) <= title_words:
+                continue                              # the title is announced separately
+            chapter.paragraphs.append(text)
+        if sum(len(p) for p in lead_in) >= min_chars:
+            chapters.insert(0, Chapter(next((t for t in lead_in if len(t) < 80), "") or path.stem, lead_in))
+    else:
+        found = []                                    # (title, paragraphs, first page, last page)
+        title, paragraphs, first, last, in_heading = "", [], 0, 0, False
+        for (page, y, text, heading), end in zip(blocks, ends):
+            if heading and in_heading and page == last and len(title) + len(text) < 150:
+                title = title.rstrip(".") + ". " + text      # "Chapitre I" then "La lettre"
+            elif heading:
+                if title or paragraphs:
+                    found.append((title, paragraphs, first, last))
+                title, paragraphs, first, last = text, [], page, page
+            else:
+                if not title and not paragraphs:
+                    first = page
+                paragraphs.append(text)
+                last = end
+            in_heading = heading
+        found.append((title, paragraphs, first, last))
+        if sum(1 for title, *_ in found if title) >= 2:
+            for title, paragraphs, first, last in found:
+                chapters.append(Chapter(title or f"Pages {first + 1}–{last + 1}", paragraphs))
+        else:
+            # No chapters to be found: parts of about twenty minutes, cut between paragraphs.
+            part: list[str] = []
+            first = None
+            for (page, y, text, heading), end in zip(blocks, ends):
+                first = page if first is None else first
+                part.append(text)
+                if sum(len(p) for p in part) >= 18_000:
+                    chapters.append(Chapter(f"Pages {first + 1}–{end + 1}", part))
+                    part, first = [], None
+            if part:
+                chapters.append(Chapter(f"Pages {(first or 0) + 1}–{ends[-1] + 1}", part))
+
+    meta = pdf.get_metadata_dict()
+    title = _clean(meta.get("Title") or "")
+    if not title or re.search(r"^(untitled|sans titre|microsoft word)|\.(docx?|odt|pdf|indd|tex)$", title, re.I):
+        title = path.stem.replace("_", " ")
+    author = _clean(meta.get("Author") or "")
+    author = "" if re.fullmatch(r"anonymous|unknown|inconnu|user|admin", author, re.I) else author
+    cover = b""
+    if len(pages) > 1 and sum(len(l.text) for l in pages[0]) < 400:
+        try:
+            cover = _pdf_render_cover(pdf[0])
+        except Exception:
+            cover = b""
+    pdf.close()
+    language = guess_language(" ".join(text for _, _, text, _ in blocks))
+    chapters = [c for c in chapters if c.chars >= min_chars]
+    return Book(title, author, language, chapters, cover, ".jpg" if cover else "")
 
 
 # --------------------------------------------------------------------------
@@ -1666,7 +1997,7 @@ def run_book(book: Book, selection: list[int], language: str, args, out_dir: Pat
 def open_book(path: Path, min_chars: int) -> Book:
     try:
         with tempfile.TemporaryDirectory() as tmp:
-            book = read_epub(to_epub(path, Path(tmp)), min_chars)
+            book = read_pdf(path, min_chars) if path.suffix.lower() == ".pdf" else read_epub(to_epub(path, Path(tmp)), min_chars)
     except (zipfile.BadZipFile, KeyError, ET.ParseError, AttributeError):
         sys.exit(f"{path.name} is not a readable EPUB file.")
     if not book.chapters:
@@ -1676,7 +2007,7 @@ def open_book(path: Path, min_chars: int) -> Book:
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Turn an ebook into one audio file per chapter, with a local voice model.")
-    ap.add_argument("book", type=Path, nargs="?", help="EPUB, AZW3 or MOBI file without DRM")
+    ap.add_argument("book", type=Path, nargs="?", help="EPUB, AZW3, MOBI or PDF file without DRM")
     ap.add_argument("--ui", action="store_true", help="open the simple web page instead of using the command line")
     ap.add_argument("-o", "--out", type=Path, help="output folder (default: ~/Audiobooks/<book title>)")
     ap.add_argument("--list", action="store_true", help="show the chapters and stop")
@@ -1966,8 +2297,8 @@ PAGE = r"""<!doctype html>
     </div>
   </section>
 
-  <div id="drop" tabindex="0" role="button"><strong>Drop an ebook here, or click to choose one</strong><span>EPUB, AZW3 or MOBI, without DRM.</span></div>
-  <input id="file" type="file" accept=".epub,.azw3,.azw,.mobi" class="hide">
+  <div id="drop" tabindex="0" role="button"><strong>Drop an ebook here, or click to choose one</strong><span>EPUB, AZW3, MOBI or PDF, without DRM.</span></div>
+  <input id="file" type="file" accept=".epub,.azw3,.azw,.mobi,.pdf" class="hide">
   <p id="err" role="alert"></p>
   <ol id="steps"><li><b>Drop a book</b>Its language is detected and a voice is chosen for your Mac.</li><li><b>Keep the whole book, or pick chapters</b>One click starts the reading.</li><li><b>Listen</b>The audiobook is ready when the reading ends. It can be paused at any time.</li></ol>
 
@@ -2035,7 +2366,7 @@ const WORDS = { ...MODELS_FR,
   "Pause":"Pause", "Show details":"Afficher les détails", "Hide details":"Masquer les détails", "Queue":"File d'attente",
   "Start reading":"Lancer la lecture", "Resume reading":"Reprendre la lecture",
   "Drop an ebook here, or click to choose one":"Déposez un livre numérique ici, ou cliquez pour en choisir un", "Add another ebook":"Ajouter un autre livre",
-  "EPUB, AZW3 or MOBI, without DRM.":"EPUB, AZW3 ou MOBI, sans DRM.",
+  "EPUB, AZW3, MOBI or PDF, without DRM.":"EPUB, AZW3, MOBI ou PDF, sans DRM.",
   "Drop a book":"Déposez un livre", "Its language is detected and a voice is chosen for your Mac.":"Sa langue est détectée et une voix est choisie pour votre Mac.",
   "Keep the whole book, or pick chapters":"Gardez tout le livre, ou choisissez des chapitres", "One click starts the reading.":"Un clic lance la lecture.",
   "Listen":"Écoutez", "The audiobook is ready when the reading ends. It can be paused at any time.":"Le livre audio est prêt à la fin de la lecture. Elle peut être mise en pause à tout moment.",

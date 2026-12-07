@@ -100,6 +100,18 @@ The book is read as written. A few things are said the way a narrator would say 
 
 `--plain` turns all of this off.
 
+## PDF files
+
+A PDF has no paragraphs and no chapters, only lines placed on pages. book2audio puts the book back together before reading it:
+
+- **Chapters** come from the PDF's bookmarks. Without bookmarks, from its headings: lines in a larger type, or "Chapitre 3", "Chapter III", "Prologue"... Without either, the book is cut into parts of about twenty minutes, named after their pages.
+- **Left out**: running heads, page numbers, footnotes and their numbers, and the table of contents page.
+- **Paragraphs** are found from indents, short last lines and the space between lines. Words cut at the end of a line are joined again.
+- **Language** is guessed from the text, since PDFs rarely carry it. `--lang` overrides it.
+- **Cover**: the first page, when it holds little text.
+
+A PDF made of scanned pages has no text: run it through OCR first (for example with `ocrmypdf`). Two-column layouts and pages full of tables are read less well than a novel.
+
 ## Command line
 
 Everything the page does is also available in the terminal. If you cloned the repo instead of installing, replace `book2audio` with `uv run book2audio.py`, or double-click `Book2Audio.command`.
@@ -108,10 +120,15 @@ Everything the page does is also available in the terminal. If you cloned the re
 book2audio book.epub --list             # check the chapters
 book2audio book.epub --preview          # 1-minute sample
 book2audio book.epub --chapters 4-38 --iphone   # run it again to resume
+book2audio book.pdf --list              # a PDF works the same way
 ```
 
 Options: `--model kokoro|voxtral|voxtral-4bit|pocket|kyutai|<hugging face id>`, `--voice`, `--lang fr|en|en-gb`, `--speed 1.1`, `--format mp3`, `--no-titles`, `--no-m4b`, `--min-chars 500`, `-o <folder>`.
 
+## Tests
+
+`pip install pypdfium2 mobi beautifulsoup4 imageio-ffmpeg soundfile numpy pytest reportlab`, then `python -m pytest tests`. The tests read PDF and EPUB books made on the spot, so they run on any computer, without a Mac or a voice model. GitHub runs them on every push.
+
 ## How it works
 
-One file, `book2audio.py`, in six steps: read the EPUB and its table of contents, cut the text into sentences-sized passages, read each passage with the model through [mlx-audio](https://github.com/Blaizzy/mlx-audio), add short silences between sentences and paragraphs, encode each chapter with ffmpeg, then join the chapters into one `.m4b`.
+One file, `book2audio.py`, in six steps: read the EPUB and its table of contents (or the PDF, its bookmarks and its layout), cut the text into sentences-sized passages, read each passage with the model through [mlx-audio](https://github.com/Blaizzy/mlx-audio), add short silences between sentences and paragraphs, encode each chapter with ffmpeg, then join the chapters into one `.m4b`.

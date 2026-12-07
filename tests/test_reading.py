@@ -1,0 +1,112 @@
+"""Reading books: PDF and EPUB, on files made here so nothing has to be downloaded."""
+import subprocess
+import sys
+import textwrap
+import zipfile
+from pathlib import Path
+
+import pytest
+from reportlab.lib import pdfencrypt
+from reportlab.lib.pagesizes import A5
+from reportlab.pdfgen import canvas
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import book2audio as b  # noqa: E402
+import pdf_fixtures  # noqa: E402
+
+TITLES = ["Chapitre I. La lettre", "Chapitre II. Le fleuve", "Chapitre III. Le retour", "Chapitre IV. La nuit"]
+
+
+@pytest.mark.parametrize("outline", ["outline", "none"])
+def test_pdf_book(tmp_path, outline):
+    path = tmp_path / "book.pdf"
+    pdf_fixtures.make(str(path), outline=outline == "outline")
+    book = b.open_book(path, 500)
+    assert (book.title, book.author, book.language) == ("La Maison du quai", "Jeanne Exemple", "fr")
+    assert [c.title for c in book.chapters] == TITLES
+    for chapter in book.chapters:
+        # no running head, page number or table of contents line, words cut at line ends joined again
+        assert chapter.paragraphs == pdf_fixtures.PARAS * 3
+    assert book.cover.startswith(b"\xff\xd8") and book.cover_ext == ".jpg"
+
+
+def test_pdf_without_headings_is_cut_into_parts(tmp_path):
+    path = tmp_path / "report.pdf"
+    c = canvas.Canvas(str(path), pagesize=A5)
+    y, page = 550, 1
+    para = "This is a plain report without any heading, to check that a long document is still cut into parts. " * 4
+    for _ in range(120):
+        for line in textwrap.wrap(para, 70):
+            if y < 60:
+                c.drawString(200, 30, str(page))
+                c.showPage()
+                page, y = page + 1, 550
+            c.drawString(40, y, line)
+            y -= 14
+        y -= 8
+    c.save()
+    book = b.open_book(path, 500)
+    assert book.language == "en" and book.author == ""
+    assert len(book.chapters) >= 3
+    assert all(c.title.startswith("Pages ") for c in book.chapters)
+    assert not any(p.strip().isdigit() for c in book.chapters for p in c.paragraphs)
+
+
+def test_scanned_pdf(tmp_path):
+    path = tmp_path / "scan.pdf"
+    c = canvas.Canvas(str(path), pagesize=A5)
+    for _ in range(3):
+        c.rect(20, 20, 380, 550, fill=1)
+        c.showPage()
+    c.save()
+    with pytest.raises(SystemExit, match="scanned"):
+        b.open_book(path, 500)
+
+
+def test_password_pdf(tmp_path):
+    path = tmp_path / "locked.pdf"
+    c = canvas.Canvas(str(path), pagesize=A5, encrypt=pdfencrypt.StandardEncryption("secret"))
+    c.drawString(50, 500, "hidden text " * 5)
+    c.showPage()
+    c.save()
+    with pytest.raises(SystemExit, match="password"):
+        b.open_book(path, 500)
+
+
+def test_epub_book(tmp_path):
+    path = tmp_path / "book.epub"
+    text = "<p>" + "Il était une fois une maison sur le quai. " * 30 + "</p>"
+    with zipfile.ZipFile(path, "w") as z:
+        z.writestr("mimetype", "application/epub+zip")
+        z.writestr("META-INF/container.xml", '<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">'
+                   '<rootfiles><rootfile full-path="book.opf" media-type="application/oebps-package+xml"/></rootfiles></container>')
+        z.writestr("book.opf", '<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="2.0">'
+                   '<metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Test</dc:title><dc:creator>Auteur</dc:creator>'
+                   '<dc:language>fr</dc:language></metadata><manifest>'
+                   '<item id="a" href="a.xhtml" media-type="application/xhtml+xml"/><item id="b" href="b.xhtml" media-type="application/xhtml+xml"/>'
+                   '</manifest><spine><itemref idref="a"/><itemref idref="b"/></spine></package>')
+        for name, title in (("a.xhtml", "Premier"), ("b.xhtml", "Second")):
+            z.writestr(name, f"<html><body><h1>{title}</h1>{text}</body></html>")
+    book = b.open_book(path, 500)
+    assert (book.title, book.author, book.language) == ("Test", "Auteur", "fr")
+    assert [c.title for c in book.chapters] == ["Premier", "Second"]
+
+
+@pytest.mark.parametrize("text,lang", [
+    ("Le chat est dans la maison et il ne veut pas sortir pour la pluie.", "fr"),
+    ("The cat was in the house and it did not want to go out in the rain.", "en"),
+    ("Der Hund ist nicht in dem Haus und er will auch nicht hinaus.", "de"),
+    ("El perro está en la casa pero no quiere salir con la lluvia.", "es"),
+])
+def test_guess_language(text, lang):
+    assert b.guess_language(text) == lang
+
+
+def test_command_line_lists_pdf_chapters(tmp_path):
+    path = tmp_path / "book.pdf"
+    pdf_fixtures.make(str(path), outline=True)
+    result = subprocess.run([sys.executable, str(ROOT / "book2audio.py"), str(path), "--list"], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    assert "Chapitre IV. La nuit" in result.stdout
