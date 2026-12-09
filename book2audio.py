@@ -882,7 +882,7 @@ class Report:
         print(message)
 
     def progress(self, i: int, n: int, minutes: float, tracker: "Tracker | None" = None) -> None:
-        extra = f" | {tracker.percent}% of the job, {tracker.left_text()}" if tracker else ""
+        extra = f" | {tracker.percent}% of the book, {tracker.left_text()}" if tracker else ""
         print(f"\r   {i}/{n} passages, {minutes:.1f} min of audio{extra}   ", end="\n" if i == n else "", flush=True)
 
 
@@ -2009,7 +2009,11 @@ def run_book(book: Book, selection: list[int], language: str, args, out_dir: Pat
     REPORT.plan([{"n": n, "title": book.chapters[n - 1].title, "chars": book.chapters[n - 1].chars, "done": n not in todo}
                  for n in selection])
     model = args.model or default_model(language)
-    tracker = Tracker(sum(script_chars(s) for s in scripts.values()), load_speeds().get(model))
+    # The percentage is of all the chapters chosen, those already done included, so that it
+    # carries on after a pause instead of starting again from 0. The time left counts only what remains.
+    already = sum(book.chapters[n - 1].chars for n in selection if n not in todo)
+    tracker = Tracker(sum(script_chars(s) for s in scripts.values()) + already, load_speeds().get(model))
+    tracker.skip(already)
     started = time.time()
     audio_seconds = 0.0
     loaded = synth_key(args, language) in _synth_cache
@@ -2762,7 +2766,7 @@ function showNow(s) {
   $("nowtitle").textContent = s.title || "";
   const cover = s.book_id && (s.queue.find(q => q.id === s.book_id) || {}).cover ? "/cover?id=" + s.book_id : "";
   $("nowcover").classList.toggle("hide", !cover); $("nowph").classList.toggle("hide", !!cover); if (cover && !$("nowcover").src.endsWith(cover)) $("nowcover").src = cover;
-  $("pct").innerHTML = reading ? `${s.percent}<small>%</small>` : "";
+  $("pct").innerHTML = reading || "book_left" in s ? `${s.percent}<small>%</small>` : "";   // a resumed book shows where it is already
   if (reading || !s.running) { $("left").textContent = reading ? s.left.replace(/^about/, "About") : ""; delete $("left").dataset.en; }
   else { const parts = loadingText(s), text = parts.map(n => n.textContent).join("");
     if ($("left").dataset.en !== text) { $("left").dataset.en = text; $("left").replaceChildren(...parts); } }

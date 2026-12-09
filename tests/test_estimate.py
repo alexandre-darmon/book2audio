@@ -84,3 +84,22 @@ def test_page_says_starting_when_the_model_is_already_loaded():
     report.plan([{"n": 1, "title": "One", "chars": 900, "done": False}])
     report.loading(None, b.Tracker(9_000, speed=1.0), ready=True)
     assert report.waiting_for_model()["model_ready"] is True
+
+
+def test_percentage_counts_the_chapters_already_done(tmp_path, monkeypatch):
+    monkeypatch.setattr(b, "LOAD_FILE", tmp_path / "load.json")
+    monkeypatch.setattr(b, "SPEEDS_FILE", tmp_path / "speeds.json")
+    monkeypatch.setattr(b, "_synth_cache", {})
+    monkeypatch.setattr(b, "make_synth", lambda args, language: FakeSynth())
+    seen = []
+    monkeypatch.setattr(b.REPORT, "loading", lambda seconds, tracker, ready=False: seen.append((tracker.percent, tracker)))
+    book = b.Book("Test", "", "fr", [b.Chapter(f"Chapitre {i}", ["Une phrase. " * 80]) for i in (1, 2, 3, 4)])
+    args = argparse.Namespace(model="pocket", lang_code=None, speed=1.0, format="wav", no_titles=False, plain=False,
+                              no_m4b=True, iphone=False)
+    out = tmp_path / "out"
+    out.mkdir()
+    for n in (1, 2):                                  # read in an earlier run
+        b.chapter_target(out, n, book.chapters[n - 1], "wav").write_bytes(b"")
+    b.run_book(book, [1, 2, 3, 4], "fr", args, out)
+    assert 45 <= seen[0][0] <= 55                     # half the book was already done
+    assert seen[0][1].percent == 100                  # and all of it at the end
