@@ -29,7 +29,7 @@ Next time, open **book2audio** from the Applications folder inside your home fol
 
 ## Use
 
-1. Drop your book: EPUB, AZW3, MOBI or PDF, without DRM.
+1. Drop your book: EPUB, AZW3, MOBI or PDF, without DRM. Several books at once open one tab each.
 2. Keep the whole book, or untick chapters.
 3. Click **Create the audiobook** and wait for the reading to end.
 

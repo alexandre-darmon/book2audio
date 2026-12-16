@@ -8,6 +8,10 @@ Copyright pages, tables of contents and the like are left unticked. The page tel
 
 Books are read one after the other, in the order of the list, chapters in order. The queue is saved on disk (`~/Audiobooks/.queue.json`) at every change.
 
+**Several books at once.** Drop or choose several files together: each one gets a tab. Set up the first one and click **Create the audiobook**: the reading starts, and the next tab opens. Each other book joins the queue with its own **Add to the queue** click; **Close** leaves a book out. Your choices on a tab are kept while you look at another one.
+
+**Order of the queue.** Drag a waiting book up or down the list, or use **Move up** and **Move down**. The book being read, and the finished ones, stay where they are; the next book read is the first one waiting.
+
 The voice model downloads once, the first time you use it. After that, models are loaded from the copy on your Mac in `~/.cache/huggingface`, without contacting Hugging Face.
 
 Audio files go to `~/Audiobooks/<book title>/`, from the page and from the command line alike (`-o` picks another folder).
