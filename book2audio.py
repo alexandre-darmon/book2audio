@@ -2770,7 +2770,7 @@ function upload(files) {
     chain = chain.then(() => {
       const background = !!book;                       // a book is on screen: it stays there, this one waits in its tab
       return api("/open", { method:"POST", headers:{ "X-Name":encodeURIComponent(f.name), ...(background ? { "X-Background":"1" } : {}) }, body:f })
-        .then(b => { d.id = b.id; d.b = b; if (!background) return openDraft(d, true); })
+        .then(b => { d.id = b.id; d.b = b; if (!background) return openDraft(d, true); if (!book) return openDraft(d); })   // the shown one was queued meanwhile
         .catch(e => { errors.push(`${f.name}: ${e.message || e}`); drafts.splice(drafts.indexOf(d), 1); });
     }).finally(renderTabs);
   });
@@ -2790,7 +2790,8 @@ function layout() {                                   // the drop zone shrinks o
   $("drop").querySelector("strong").textContent = busy ? "Add another ebook" : "Drop an ebook here, or click to choose one";
 }
 let dragId = "", lastQueue = [];
-const movable = q => q.status === "waiting" || q.status === "error";          // the book being read, and finished ones, stay put
+const movable = (q, k, all) => (q.status === "waiting" || q.status === "error")     // the book being read, finished ones, and those before it stay put
+  && k > all.findIndex(x => x.status === "running");
 function moveTo(id, targetId, after) {                // the new order of the books that can move, sent to the server
   const ids = lastQueue.filter(movable).map(q => q.id).filter(x => x !== id);
   let k = ids.indexOf(targetId); if (k < 0) return; if (after) k += 1;
@@ -2889,7 +2890,7 @@ function showNow(s) {
 }
 let cmpSeen = "";
 function showCompare(s) {
-  const rows = s.compare || []; $("cmp").classList.toggle("hide", !rows.length || !book);
+  const rows = s.compare || []; $("cmp").classList.toggle("hide", !rows.length || !book || s.sample_id !== current);   // made from another tab's book
   const sig = JSON.stringify(rows) + s.comparing; if (sig === cmpSeen) return; cmpSeen = sig;   // do not restart players that are playing
   $("cmprows").innerHTML = "";
   rows.forEach(r => {
@@ -2912,7 +2913,7 @@ function poll() {
     if (s.machine && s.machine.memory_gb) $("mac").textContent = `on ${s.machine.chip}, ${s.machine.memory_gb} GB`;
     showQueue(s); showNow(s); showCompare(s); showVoices(s);
     $("preview").disabled = $("compare").disabled = s.running;
-    if (s.preview && s.preview_at !== lastPreview) { lastPreview = s.preview_at; $("player").src = "/audio?f=" + encodeURIComponent(s.preview) + "&t=" + s.preview_at; $("player").classList.remove("hide"); $("player").play().catch(() => {}); }
+    if (s.preview && s.preview_at !== lastPreview && s.sample_id === current) { lastPreview = s.preview_at; $("player").src = "/audio?f=" + encodeURIComponent(s.preview) + "&t=" + s.preview_at; $("player").classList.remove("hide"); $("player").play().catch(() => {}); }
     if (book && s.book_done) s.book_done.forEach(n => { const row = $("chapters").children[n - 1]; if (row && !row.classList.contains("done")) { row.classList.add("done"); row.classList.remove("skip");
       const k = row.querySelector(".tagk") || row.querySelector(".t").appendChild(Object.assign(document.createElement("span"), { className:"tagk" })); k.textContent = "done"; } });
     if (wasRunning && !s.running && !s.error && s.kind && s.kind.startsWith("Book") && s.queue.every(q => q.status !== "waiting")) toast("The queue is finished.");
@@ -2937,6 +2938,8 @@ const setAll = fn => { document.querySelectorAll("#chapters .ch").forEach(r => r
 $("all").onclick = () => setAll(r => !r.classList.contains("skip")); $("none").onclick = () => setAll(() => false);
 $("todo").onclick = () => setAll(r => !r.classList.contains("done") && !r.classList.contains("skip"));
 $("closebook").onclick = closeBook;
+addEventListener("pagehide", () => { const ids = drafts.map(d => d.id).filter(Boolean);    // a reload starts with no tab: free them
+  if (ids.length) navigator.sendBeacon("/discard", new Blob([JSON.stringify({ ids })], { type:"application/json" })); });
 $("vall").onclick = () => makeSamples(voiceList().filter(v => !samples.has(v.stem)).map(v => v.id));
 $("preview").onclick = () => { const d = settings(); if (d) post("/preview", d).then(poll).catch(fail); };
 $("compare").onclick = () => { const d = settings(); if (d) post("/compare", d).then(poll).catch(fail); };
@@ -2993,6 +2996,7 @@ class WebReport(Report):
         self.error = ""
         self.preview = ""
         self.preview_at = 0
+        self.sample_id = ""                   # the tab whose book the preview and the comparison were made from
         self.percent = 0
         self.left = ""
         self.load_s: float | None = None   # how long the voice model took to load last time
@@ -3071,7 +3075,7 @@ def serve_ui(args, port: int = 8765, open_browser: bool = True) -> int:
     global REPORT
     state = REPORT = WebReport()
     jobs: queue.Queue = queue.Queue()
-    session: dict = {"book": None, "out": None, "epub": None, "restart": ""}    # the book shown in the page
+    session: dict = {"book": None, "out": None, "epub": None, "id": "", "restart": ""}    # the book shown in the page
     drafts: dict[str, dict] = {}                     # every book dropped and not yet queued: one tab each in the page
     uploads = Path(tempfile.mkdtemp(prefix="book2audio-"))
     boot = str(int(time.time() * 1000))              # lets the page tell a fresh start from the old one
@@ -3177,7 +3181,7 @@ def serve_ui(args, port: int = 8765, open_browser: bool = True) -> int:
                             "error": state.error, "percent": state.percent, "left": state.left, "current": state.current,
                             **(state.waiting_for_model() if state.running else {}),
                             "preview": state.preview, "preview_at": state.preview_at, "queue": view,
-                            "compare": state.results, "comparing": state.comparing,
+                            "compare": state.results, "comparing": state.comparing, "sample_id": state.sample_id,
                             "segments": state.segments if state.running else [], "now": state.now,
                             "speeds": load_speeds(), "machine": {"chip": machine_info()["chip"], "memory_gb": machine_info()["memory_gb"]},
                             "samples": sorted(set(voice_samples()) | set(_published)), "sampling": state.sampling if state.running else "",
@@ -3233,7 +3237,7 @@ def serve_ui(args, port: int = 8765, open_browser: bool = True) -> int:
                     path.parent.mkdir(parents=True, exist_ok=True)
                     path.write_bytes(body)
                     book = open_book(path, args.min_chars)
-                    drafts[draft_id] = {"book": book, "out": args.out or default_out(book), "epub": path}
+                    drafts[draft_id] = {"book": book, "out": args.out or default_out(book), "epub": path, "id": draft_id}
                     if not self.headers.get("X-Background"):     # several books dropped: the one shown stays the one shown
                         session.update(drafts[draft_id])
                         state.preview, state.results = "", []
@@ -3250,6 +3254,7 @@ def serve_ui(args, port: int = 8765, open_browser: bool = True) -> int:
                         return self.reply({"error": "Already working. Stop it first."}, 409)
                     if not session["book"]:
                         return self.reply({"error": "Choose a book first."}, 400)
+                    state.sample_id = session["id"]
                     state.running, state.stop, state.error, state.lines, state.current = True, False, "", [], "Comparing models"
                     state.kind, state.title = "Comparing models", session["book"].title
                     state.percent, state.left, state.segments, state.now, state.results = 0, "", [], 0, []
@@ -3295,6 +3300,7 @@ def serve_ui(args, port: int = 8765, open_browser: bool = True) -> int:
                         return self.reply({"error": "Already working. Stop it first."}, 409)
                     if not session["book"]:
                         return self.reply({"error": "Choose a book first."}, 400)
+                    state.sample_id = session["id"]
                     state.running, state.stop, state.error, state.lines, state.current = True, False, "", [], "Preview"
                     state.kind, state.title = "Preview", session["book"].title
                     state.percent, state.left, state.segments, state.now = 0, "", [], 0
@@ -3307,10 +3313,15 @@ def serve_ui(args, port: int = 8765, open_browser: bool = True) -> int:
                         return self.reply({"error": "This book is no longer open. Drop it again."}, 404)
                     session.update(draft)
                     self.reply({"ok": True})
-                elif self.path == "/discard":              # a tab closed without making its audiobook
-                    draft = drafts.pop(json.loads(body).get("id"), None)
-                    if draft and session["book"] is draft["book"]:
-                        session.update(book=None, out=None, epub=None)
+                elif self.path == "/discard":              # tabs closed without making their audiobook, or the page left
+                    wanted = json.loads(body or b"{}")
+                    for i in wanted.get("ids") or [wanted.get("id")]:
+                        draft = drafts.pop(i, None)
+                        if not draft:
+                            continue
+                        if session["book"] is draft["book"]:
+                            session.update(book=None, out=None, epub=None, id="")
+                        shutil.rmtree(draft["epub"].parent, ignore_errors=True)
                     self.reply({"ok": True})
                 elif self.path == "/queue/add":
                     job = json.loads(body)
@@ -3332,14 +3343,16 @@ def serve_ui(args, port: int = 8765, open_browser: bool = True) -> int:
                                       "chapters": chapters, "model": job.get("model"), "voice": job.get("voice"), "lang": job.get("lang"),
                                       "iphone": bool(job.get("iphone")), "status": "waiting", "note": ""})
                         save_queue()
-                    drafts.pop(job.get("id"), None)
+                    if drafts.pop(job.get("id"), None):    # its copy is in the book's folder now
+                        shutil.rmtree(epub.parent, ignore_errors=True)
                     self.reply({"ok": True})
                 elif self.path == "/queue/order":          # books dragged in the list: the next one read is the first waiting
                     # Only the books not started yet move, among the places they hold: the one being read,
                     # and those finished, stay where they are.
                     wanted = json.loads(body).get("ids") or []
                     with lock:
-                        slots = [k for k, q in enumerate(items) if q["status"] in ("waiting", "error")]
+                        running = max((k for k, q in enumerate(items) if q["status"] == "running"), default=-1)
+                        slots = [k for k, q in enumerate(items) if k > running and q["status"] in ("waiting", "error")]
                         by_id = {items[k]["id"]: items[k] for k in slots}
                         if sorted(wanted) != sorted(by_id):
                             return self.reply({"error": "The queue has just changed. Try again."}, 409)

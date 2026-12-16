@@ -102,3 +102,10 @@ def test_a_closed_tab_cannot_be_queued(app):
     assert call(url, "/discard", {"id": book["id"]})[0] == 200
     assert call(url, "/select", {"id": book["id"]})[0] == 404
     assert call(url, "/queue/add", {"id": book["id"], "chapters": [1]})[0] == 400
+
+
+def test_tabs_left_behind_are_freed_together(app):
+    url, books = app
+    ids = [call(url, "/open", headers={"X-Name": f"{n}.pdf", "X-Background": "1"}, raw=books[n])[1]["id"] for n in ("Un", "Deux")]
+    assert call(url, "/discard", {"ids": ids})[0] == 200          # what the page sends when it is left
+    assert all(call(url, "/select", {"id": i})[0] == 404 for i in ids)
