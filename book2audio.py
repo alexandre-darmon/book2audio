@@ -2296,6 +2296,14 @@ PAGE = r"""<!doctype html>
   .ch:last-child { border-bottom:0; } .ch:hover { background:var(--raise); }
   .ch .n { color:var(--faint); text-align:right; } .ch .t { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; } .ch .m { color:var(--soft); }
   .ch.done .t, .ch.skip .t { color:var(--soft); }
+  #tabs { display:flex; gap:6px; flex-wrap:wrap; margin:0 0 16px; }
+  #tabs button { max-width:220px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:13px; height:30px; padding:0 12px; }
+  #tabs button[aria-selected="true"] { border-color:var(--accent); background:var(--accent-wash); color:var(--ink); font-weight:600; }
+  #tabs button.loading { color:var(--soft); font-style:italic; }
+  #tabnote { font-size:13px; color:var(--soft); margin:-8px 0 14px; }
+  .q.movable { cursor:grab; } .q .grip { color:var(--faint); justify-self:center; cursor:grab; user-select:none; }
+  .q.dragging { opacity:.45; } .q.before { box-shadow:inset 0 2px 0 var(--accent); } .q.after { box-shadow:inset 0 -2px 0 var(--accent); }
+  .q .mv { font-size:13px; }
   .tagk { color:var(--soft); font-size:11px; margin-left:8px; border:1px solid var(--line); border-radius:4px; padding:1px 6px; }
   .ch.done .tagk { color:var(--ok); border-color:color-mix(in srgb, var(--ok) 40%, var(--line)); }
   .icloud { display:flex; align-items:center; gap:8px; margin-top:14px; } .icloud.hide { display:none; }
@@ -2370,11 +2378,13 @@ PAGE = r"""<!doctype html>
   </section>
 
   <div id="drop" tabindex="0" role="button"><strong>Drop an ebook here, or click to choose one</strong><span>EPUB, AZW3, MOBI or PDF, without DRM.</span></div>
-  <input id="file" type="file" accept=".epub,.azw3,.azw,.mobi,.pdf" class="hide">
+  <input id="file" type="file" accept=".epub,.azw3,.azw,.mobi,.pdf" multiple class="hide">
   <p id="err" role="alert"></p>
   <ol id="steps"><li><b>Drop a book</b>Its language is detected and a voice is chosen for your Mac.</li><li><b>Keep the whole book, or pick chapters</b>One click starts the reading.</li><li><b>Listen</b>The audiobook is ready when the reading ends. It can be paused at any time.</li></ol>
 
   <section id="book" class="panel hide">
+    <div id="tabs" role="tablist" aria-label="Books to set up" class="hide"></div>
+    <p id="tabnote" class="hide"></p>
     <div class="book-head">
       <div class="with-cover"><img id="bookcover" class="cover hide" alt=""><span id="bookph" class="cover ph" aria-hidden="true"><svg viewBox="0 0 64 64" width="30" height="30"><path d="M13 30 V34 M22 26 V38 M42 26 V38 M51 30 V34" fill="none" stroke="var(--glyph)" stroke-width="6" stroke-linecap="square"/><rect x="28" y="20" width="8" height="24" fill="#8C52EE"/></svg></span><div><h2 id="title"></h2><div id="meta"></div></div></div>
       <button id="closebook" class="quiet" aria-label="Close this book">Close</button>
@@ -2435,7 +2445,8 @@ const WORDS = { ...MODELS_FR,
   "Restarting":"Redémarrage", "This page comes back by itself in a few seconds. Nothing read so far is lost.":"Cette page revient toute seule dans quelques secondes. Rien de ce qui a été lu n'est perdu.",
   "Restart book2audio":"Redémarrer book2audio", "Restart, for example after an update. A book being read goes on where it stopped.":"Redémarrer, par exemple après une mise à jour. Un livre en cours reprend là où il s'est arrêté.",
   "Turn book2audio off":"Éteindre book2audio", "Turn book2audio off. Everything read so far is kept.":"Éteindre book2audio. Tout ce qui a été lu est conservé.",
-  "Pause":"Pause", "Show details":"Afficher les détails", "Hide details":"Masquer les détails", "Queue":"File d'attente",
+  "Pause":"Pause", "Books to set up":"Livres à paramétrer", "Move up":"Monter", "Move down":"Descendre",
+  "Drag to change the order. The book being read stays where it is.":"Glissez pour changer l'ordre. Le livre en cours de lecture reste à sa place.", "Show details":"Afficher les détails", "Hide details":"Masquer les détails", "Queue":"File d'attente",
   "Start reading":"Lancer la lecture", "Resume reading":"Reprendre la lecture",
   "Drop an ebook here, or click to choose one":"Déposez un livre numérique ici, ou cliquez pour en choisir un", "Add another ebook":"Ajouter un autre livre",
   "EPUB, AZW3, MOBI or PDF, without DRM.":"EPUB, AZW3, MOBI ou PDF, sans DRM.",
@@ -2503,7 +2514,13 @@ const RULES = [
   [/^About (.+) left \(done around (.+)\)$/i, (m, d, t) => `Encore environ ${d} (fin vers ${t})`],
   [/^Getting the voice model ready, about (.+)\.\.\.$/, (m, d) => `Préparation du modèle de voix, environ ${d}...`],
   [/^About (.+) for the book \(done around (.+)\)\.$/, (m, d, t) => `Environ ${d} pour le livre (fin vers ${t}).`],
+  [/^Reading (\d+) books\.\.\.$/, (m, n) => `Lecture de ${n} livres...`],
   [/^Reading (.+)\.\.\.$/, (m, f) => `Lecture de ${f}...`],
+  [/^(\d+) books to set up\. Each one goes into the queue when you click Create the audiobook; the reading starts with the first\.$/,
+    (m, n) => `${n} livres à paramétrer. Chacun rejoint la file quand vous cliquez sur Créer le livre audio ; la lecture commence dès le premier.`],
+  [/^(\d+) books to set up\. Each one goes into the queue when you click Add to the queue\.$/,
+    (m, n) => `${n} livres à paramétrer. Chacun rejoint la file quand vous cliquez sur Ajouter à la file.`],
+  [/^Move (.+) up$/, (m, t) => `Monter ${t}`, true], [/^Move (.+) down$/, (m, t) => `Descendre ${t}`, true],
   [/^(\d+) of (\d+) chapters$/, (m, a, b) => `${a} sur ${b} chapitres`],
   [/^(\d+) of (\d+) chapters done$/, (m, a, b) => `${a} chapitres terminés sur ${b}`],
   [/^(\d+)% of this (chapter|passage)$/, (m, p, w) => `${p} % de ce ${w === "chapter" ? "chapitre" : "passage"}`],
@@ -2532,7 +2549,7 @@ function french(s, label) {                          // label: the text is a but
   if (out === null) for (const [re, fn, only] of RULES) { if (only && !label) continue; const m = core.match(re); if (m) { out = fn(...m); break; } }
   return out === null || out === core ? s : s.replace(core, () => out);
 }
-const KEEP = "#log, #title, #chapters .t, .q .t, #cscript, script, style";      // the book's own words stay as they are
+const KEEP = "#log, #title, #chapters .t, .q .t, #tabs, #cscript, script, style";      // the book's own words stay as they are
 const ATTRS = ["title", "aria-label", "placeholder"];
 const labels = node => ATTRS.forEach(a => { const v = node.getAttribute(a); if (v) { const t = french(v, true); if (t !== v) node.setAttribute(a, t); } });
 function translate(node) {
@@ -2702,10 +2719,63 @@ function showBook(b) {
   $("iphone").checked = last !== "no";
   layout(); countSelected(); $("book").scrollIntoView({ behavior:"smooth", block:"start" });
 }
-function closeBook() { vplayer.pause(); book = null; $("book").classList.add("hide"); layout(); }
-function upload(file) {
-  if (!file) return; $("drop").querySelector("strong").textContent = "Reading " + file.name + "...";
-  api("/open", { method:"POST", headers:{ "X-Name": encodeURIComponent(file.name) }, body:file }).then(showBook).catch(fail).finally(layout);
+// ---- Several books at once: one tab each. Each one is set up, then queued with its own click.
+let drafts = [], current = "", draftKey = 0;           // {key, name, id, b: what the server read, state: the choices made}
+function snapshot() {
+  return { lang:$("lang").value, model:$("model").value, voice:$("voice").value, iphone:$("iphone").checked, open:!$("opts").classList.contains("hide"),
+           chapters:[...document.querySelectorAll("#chapters input")].map(i => i.checked) };
+}
+function restore(st) {                                 // back on a tab: the choices made there before
+  $("lang").value = st.lang; fillModels();
+  const m = [...$("model").options].find(o => o.value === st.model && !o.disabled); if (m) $("model").value = st.model;
+  $("voice").value = st.voice; fillVoices();
+  document.querySelectorAll("#chapters input").forEach((i, k) => { if (k < st.chapters.length) i.checked = st.chapters[k]; });
+  $("iphone").checked = st.iphone; showOptions(st.open); countSelected(); showPlan();
+}
+function renderTabs() {
+  const show = drafts.length > 1;
+  $("tabs").classList.toggle("hide", !show); $("tabnote").classList.toggle("hide", !show);
+  $("tabs").innerHTML = "";
+  drafts.forEach(d => {
+    const t = document.createElement("button"); t.type = "button"; t.setAttribute("role", "tab");
+    t.setAttribute("aria-selected", d.id !== "" && d.id === current); t.className = d.b ? "" : "loading";
+    t.textContent = d.b ? d.b.title : d.name + "..."; t.title = d.b ? d.b.title : d.name; t.disabled = !d.b;
+    t.onclick = () => { if (d.id !== current) openDraft(d); };
+    $("tabs").append(t);
+  });
+  $("tabnote").textContent = `${drafts.length} books to set up. Each one goes into the queue when you click ${working ? "Add to the queue." : "Create the audiobook; the reading starts with the first."}`;
+}
+function openDraft(d, selected) {                      // selected: the server already works on it
+  const was = drafts.find(x => x.id === current); if (was && book) was.state = snapshot();
+  return (selected ? Promise.resolve() : post("/select", { id:d.id })).then(() => {
+    current = d.id; showBook(d.b); if (d.state) restore(d.state); renderTabs();
+  }).catch(fail);
+}
+function nextDraft(gone) {                             // the tab after the one just queued or closed, or the panel closes
+  const k = drafts.findIndex(x => x.id === gone); if (k >= 0) drafts.splice(k, 1);
+  const next = drafts.filter(x => x.b)[Math.max(0, Math.min(k, drafts.filter(x => x.b).length - 1))];
+  if (next) { book = null; return openDraft(next); }
+  current = ""; vplayer.pause(); book = null; $("book").classList.add("hide"); renderTabs(); layout();
+  return Promise.resolve();
+}
+function closeBook() { const id = current; if (id) post("/discard", { id }).catch(() => {}); nextDraft(id); }
+function upload(files) {
+  files = [...(files || [])].filter(Boolean); if (!files.length) return;
+  $("err").textContent = "";
+  $("drop").querySelector("strong").textContent = files.length > 1 ? `Reading ${files.length} books...` : "Reading " + files[0].name + "...";
+  const errors = [];
+  let chain = Promise.resolve();
+  files.forEach(f => {
+    const d = { key:++draftKey, name:f.name, id:"", b:null, state:null }; drafts.push(d);
+    chain = chain.then(() => {
+      const background = !!book;                       // a book is on screen: it stays there, this one waits in its tab
+      return api("/open", { method:"POST", headers:{ "X-Name":encodeURIComponent(f.name), ...(background ? { "X-Background":"1" } : {}) }, body:f })
+        .then(b => { d.id = b.id; d.b = b; if (!background) return openDraft(d, true); })
+        .catch(e => { errors.push(`${f.name}: ${e.message || e}`); drafts.splice(drafts.indexOf(d), 1); });
+    }).finally(renderTabs);
+  });
+  renderTabs();
+  chain.finally(() => { if (errors.length) $("err").textContent = errors.join(" "); layout(); });
 }
 function settings() {
   const chapters = countSelected(); if (!chapters.length) { fail("Tick at least one chapter."); return null; }
@@ -2719,18 +2789,47 @@ function layout() {                                   // the drop zone shrinks o
   $("drop").classList.toggle("small", busy); $("steps").classList.toggle("hide", busy);
   $("drop").querySelector("strong").textContent = busy ? "Add another ebook" : "Drop an ebook here, or click to choose one";
 }
+let dragId = "", lastQueue = [];
+const movable = q => q.status === "waiting" || q.status === "error";          // the book being read, and finished ones, stay put
+function moveTo(id, targetId, after) {                // the new order of the books that can move, sent to the server
+  const ids = lastQueue.filter(movable).map(q => q.id).filter(x => x !== id);
+  let k = ids.indexOf(targetId); if (k < 0) return; if (after) k += 1;
+  ids.splice(k, 0, id);
+  post("/queue/order", { ids }).then(poll).catch(e => { fail(e); poll(); });
+}
 function showQueue(s) {
   hasQueue = s.queue.length > 0; $("queue").classList.toggle("hide", !hasQueue);
+  lastQueue = s.queue;
+  if (dragId) return;                                  // a book is being moved: the list is redrawn once it is dropped
   $("qlist").innerHTML = "";
+  const order = s.queue.filter(movable);
   s.queue.forEach(q => {
     const row = document.createElement("div"); row.className = "q " + q.status;
-    row.innerHTML = `<span class="dot"></span><span class="t"></span><span class="links"><a class="open">Open folder</a>${q.status === "running" ? "" : `<a class="rm">Remove</a>`}</span>
+    const k = order.indexOf(q), canMove = k >= 0 && order.length > 1;
+    row.innerHTML = `${canMove ? '<span class="grip" aria-hidden="true">⋮⋮</span>' : '<span class="dot"></span>'}<span class="t"></span><span class="links"><a class="open">Open folder</a>${q.status === "running" ? "" : `<a class="rm">Remove</a>`}</span>
       <span class="meta"><span class="what"></span><span class="mini"><i style="width:${q.chapters ? 100 * q.done / q.chapters : 0}%"></i></span><span>${q.done} of ${q.chapters} chapters</span></span>`;
     row.querySelector(".t").textContent = q.title;
     const what = row.querySelector(".what"); what.textContent = q.status === "error" && q.note ? "Failed: " + q.note : STATUS[q.status]; if (q.status === "error") what.className = "note";
     if (q.status === "done") { const h = document.createElement("span"); h.className = "hint";
       h.textContent = q.iphone ? "Copied to iCloud Drive. On your iPhone: Files, iCloud Drive, Audiobooks, then open the .m4b file in an audiobook player."
                                : "The audiobook is the .m4b file in its folder."; row.append(h); }
+    if (canMove) {
+      row.classList.add("movable"); row.draggable = true; row.title = "Drag to change the order. The book being read stays where it is.";
+      const links = row.querySelector(".links");
+      [["up", k > 0, order[k - 1]], ["down", k < order.length - 1, order[k + 1]]].forEach(([dir, ok, other]) => { if (!ok) return;
+        const a = document.createElement("a"); a.className = "mv"; a.href = "#"; a.textContent = dir === "up" ? "Move up" : "Move down";
+        a.setAttribute("aria-label", `Move ${q.title} ${dir}`);
+        a.onclick = e => { e.preventDefault(); moveTo(q.id, other.id, dir === "down"); }; links.prepend(a); });
+      row.ondragstart = e => { dragId = q.id; e.dataTransfer.effectAllowed = "move"; e.dataTransfer.setData("text/plain", q.id); setTimeout(() => row.classList.add("dragging"), 0); };
+      row.ondragend = () => { row.classList.remove("dragging"); document.querySelectorAll(".q.before, .q.after").forEach(r => r.classList.remove("before", "after"));
+        if (dragId) { dragId = ""; showQueue({ ...s, queue:lastQueue }); } };
+      row.ondragover = e => { if (!dragId || dragId === q.id) return; e.preventDefault(); e.dataTransfer.dropEffect = "move";
+        const r = row.getBoundingClientRect(), after = e.clientY > r.top + r.height / 2;
+        row.classList.toggle("after", after); row.classList.toggle("before", !after); };
+      row.ondragleave = () => row.classList.remove("before", "after");
+      row.ondrop = e => { if (!dragId || dragId === q.id) return; e.preventDefault();
+        const id = dragId, r = row.getBoundingClientRect(), after = e.clientY > r.top + r.height / 2; dragId = ""; moveTo(id, q.id, after); };
+    }
     row.querySelector(".open").onclick = () => post("/folder", { id:q.id }).catch(fail);
     const a = row.querySelector(".rm"); if (a) a.onclick = () => post("/queue/remove", { id:q.id }).then(poll).catch(fail);
     $("qlist").append(row);
@@ -2827,10 +2926,11 @@ function poll() {
 }
 $("drop").onclick = () => $("file").click();
 $("drop").onkeydown = e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); $("file").click(); } };
-$("file").onchange = e => { upload(e.target.files[0]); e.target.value = ""; };   // so the same book can be chosen again
-["dragover","dragenter"].forEach(n => document.addEventListener(n, e => { e.preventDefault(); $("drop").classList.add("over"); }));
-["dragleave","drop"].forEach(n => document.addEventListener(n, e => { e.preventDefault(); $("drop").classList.remove("over"); }));
-document.addEventListener("drop", e => upload(e.dataTransfer.files[0]));              // a book can be dropped anywhere on the page
+$("file").onchange = e => { upload(e.target.files); e.target.value = ""; };   // so the same book can be chosen again
+const carriesFiles = e => !!e.dataTransfer && [...(e.dataTransfer.types || [])].includes("Files");     // not a book of the queue being moved
+["dragover","dragenter"].forEach(n => document.addEventListener(n, e => { if (!carriesFiles(e)) return; e.preventDefault(); $("drop").classList.add("over"); }));
+["dragleave","drop"].forEach(n => document.addEventListener(n, e => { if (!carriesFiles(e)) return; e.preventDefault(); $("drop").classList.remove("over"); }));
+document.addEventListener("drop", e => { if (carriesFiles(e)) upload(e.dataTransfer.files); });     // books can be dropped anywhere on the page
 $("lang").onchange = () => { fillModels(); countSelected(); };
 $("model").onchange = () => { fillVoices(); countSelected(); }; $("chapters").onchange = countSelected;
 const setAll = fn => { document.querySelectorAll("#chapters .ch").forEach(r => r.querySelector("input").checked = fn(r)); countSelected(); };
@@ -2840,9 +2940,13 @@ $("closebook").onclick = closeBook;
 $("vall").onclick = () => makeSamples(voiceList().filter(v => !samples.has(v.stem)).map(v => v.id));
 $("preview").onclick = () => { const d = settings(); if (d) post("/preview", d).then(poll).catch(fail); };
 $("compare").onclick = () => { const d = settings(); if (d) post("/compare", d).then(poll).catch(fail); };
-$("add").onclick = () => { const d = settings(); if (!d) return; const title = book.title, start = !working;   // one click: queued, and started if nothing else is being read
-  post("/queue/add", d).then(() => start ? post("/queue/start") : null)
-    .then(() => { toast(start ? `Reading started: ${title}` : `Added to the queue: ${title}`); closeBook(); poll(); window.scrollTo({ top:0, behavior:"smooth" }); }).catch(fail); };
+$("add").onclick = () => { const d = settings(); if (!d) return; const title = book.title, start = !working, id = current;   // one click: queued, and started if nothing else is being read
+  $("add").disabled = true;
+  post("/queue/add", { ...d, id }).then(() => start ? post("/queue/start") : null)
+    .then(() => { toast(start ? `Reading started: ${title}` : `Added to the queue: ${title}`); working = working || start;
+      const more = drafts.some(x => x.id !== id && x.b); nextDraft(id); poll();
+      if (more) $("book").scrollIntoView({ behavior:"smooth", block:"start" }); else window.scrollTo({ top:0, behavior:"smooth" }); })
+    .catch(fail).finally(() => { $("add").disabled = false; if (book) countSelected(); }); };
 $("qstart").onclick = () => post("/queue/start").then(poll).catch(fail);
 $("stop").onclick = () => { $("stop").disabled = true; post("/stop").then(() => toast("Pausing after this passage. The position is saved.")).catch(fail).finally(() => { setTimeout(() => { $("stop").disabled = false; }, 3000); poll(); }); };
 $("folder").onclick = () => post("/folder").catch(fail);
@@ -2967,7 +3071,8 @@ def serve_ui(args, port: int = 8765, open_browser: bool = True) -> int:
     global REPORT
     state = REPORT = WebReport()
     jobs: queue.Queue = queue.Queue()
-    session: dict = {"book": None, "out": None, "epub": None, "restart": ""}
+    session: dict = {"book": None, "out": None, "epub": None, "restart": ""}    # the book shown in the page
+    drafts: dict[str, dict] = {}                     # every book dropped and not yet queued: one tab each in the page
     uploads = Path(tempfile.mkdtemp(prefix="book2audio-"))
     boot = str(int(time.time() * 1000))              # lets the page tell a fresh start from the old one
     restarted = os.environ.pop("BOOK2AUDIO_RESTARTED", "")
@@ -3077,7 +3182,7 @@ def serve_ui(args, port: int = 8765, open_browser: bool = True) -> int:
                             "speeds": load_speeds(), "machine": {"chip": machine_info()["chip"], "memory_gb": machine_info()["memory_gb"]},
                             "samples": sorted(set(voice_samples()) | set(_published)), "sampling": state.sampling if state.running else "",
                             "sample_errors": state.sample_errors, "my_voices": my_voices(),
-                            "boot": boot, "kind": state.kind, "title": state.title, "book_id": state.book_id if state.kind.startswith("Book") else "",
+                            "boot": boot, "kind": book_kind(), "title": state.title, "book_id": state.book_id if state.kind.startswith("Book") else "",
                             "book_done": files_done(session["out"], list(range(1, len(book.chapters) + 1))) if book else []})
             elif url.path == "/cover":                # the cover of the book being set up, or of a queued one
                 wanted = parse_qs(url.query).get("id", [""])[0]
@@ -3123,15 +3228,19 @@ def serve_ui(args, port: int = 8765, open_browser: bool = True) -> int:
             try:
                 if self.path == "/open":
                     name = Path(unquote(self.headers.get("X-Name", "book.epub"))).name
-                    path = uploads / name
+                    draft_id = f"{time.time_ns()}"
+                    path = uploads / draft_id / name      # a folder each: two books may have the same file name
+                    path.parent.mkdir(parents=True, exist_ok=True)
                     path.write_bytes(body)
                     book = open_book(path, args.min_chars)
-                    session.update(book=book, out=args.out or default_out(book), epub=path)
-                    state.preview, state.results = "", []
+                    drafts[draft_id] = {"book": book, "out": args.out or default_out(book), "epub": path}
+                    if not self.headers.get("X-Background"):     # several books dropped: the one shown stays the one shown
+                        session.update(drafts[draft_id])
+                        state.preview, state.results = "", []
                     everything = list(range(1, len(book.chapters) + 1))
-                    done = files_done(session["out"], everything)
-                    self.reply({"title": book.title, "author": book.author, "language": (args.lang or book.language or "en").lower(),
-                                "out": str(session["out"]).replace(str(Path.home()), "~"),
+                    done = files_done(drafts[draft_id]["out"], everything)
+                    self.reply({"id": draft_id, "title": book.title, "author": book.author, "language": (args.lang or book.language or "en").lower(),
+                                "out": str(drafts[draft_id]["out"]).replace(str(Path.home()), "~"),
                                 "catalog": catalog(), "cover": bool(book.cover),
                                 "chapters": [{"n": n, "title": c.title, "minutes": round(c.chars / 900), "done": n in done,
                                               "skip": is_front_matter(c)}
@@ -3192,15 +3301,27 @@ def serve_ui(args, port: int = 8765, open_browser: bool = True) -> int:
                     state.load_t0 = 0.0
                     jobs.put({"kind": "preview", **json.loads(body)})
                     self.reply({"ok": True})
+                elif self.path == "/select":               # another tab: that book is the one the page works on
+                    draft = drafts.get(json.loads(body).get("id"))
+                    if not draft:
+                        return self.reply({"error": "This book is no longer open. Drop it again."}, 404)
+                    session.update(draft)
+                    self.reply({"ok": True})
+                elif self.path == "/discard":              # a tab closed without making its audiobook
+                    draft = drafts.pop(json.loads(body).get("id"), None)
+                    if draft and session["book"] is draft["book"]:
+                        session.update(book=None, out=None, epub=None)
+                    self.reply({"ok": True})
                 elif self.path == "/queue/add":
-                    book, out = session["book"], session["out"]
-                    if not book:
-                        return self.reply({"error": "Choose a book first."}, 400)
                     job = json.loads(body)
+                    draft = drafts.get(job.get("id")) if job.get("id") else session
+                    if not draft or not draft["book"]:
+                        return self.reply({"error": "Choose a book first."}, 400)
+                    book, out, epub = draft["book"], draft["out"], draft["epub"]
                     chapters = sorted(n for n in job.get("chapters", []) if 1 <= n <= len(book.chapters))
                     out.mkdir(parents=True, exist_ok=True)
-                    source = out / (".source" + session["epub"].suffix.lower())   # kept so the queue survives a restart
-                    shutil.copy2(session["epub"], source)
+                    source = out / (".source" + epub.suffix.lower())   # kept so the queue survives a restart
+                    shutil.copy2(epub, source)
                     if book.cover:
                         (out / f"cover{book.cover_ext}").write_bytes(book.cover)
                     with lock:
@@ -3210,6 +3331,20 @@ def serve_ui(args, port: int = 8765, open_browser: bool = True) -> int:
                         items.append({"id": str(int(time.time() * 1000)), "title": book.title, "epub": str(source), "out": str(out),
                                       "chapters": chapters, "model": job.get("model"), "voice": job.get("voice"), "lang": job.get("lang"),
                                       "iphone": bool(job.get("iphone")), "status": "waiting", "note": ""})
+                        save_queue()
+                    drafts.pop(job.get("id"), None)
+                    self.reply({"ok": True})
+                elif self.path == "/queue/order":          # books dragged in the list: the next one read is the first waiting
+                    # Only the books not started yet move, among the places they hold: the one being read,
+                    # and those finished, stay where they are.
+                    wanted = json.loads(body).get("ids") or []
+                    with lock:
+                        slots = [k for k, q in enumerate(items) if q["status"] in ("waiting", "error")]
+                        by_id = {items[k]["id"]: items[k] for k in slots}
+                        if sorted(wanted) != sorted(by_id):
+                            return self.reply({"error": "The queue has just changed. Try again."}, 409)
+                        for k, i in zip(slots, wanted):
+                            items[k] = by_id[i]
                         save_queue()
                     self.reply({"ok": True})
                 elif self.path == "/queue/remove":
@@ -3258,6 +3393,14 @@ def serve_ui(args, port: int = 8765, open_browser: bool = True) -> int:
                 self.reply({"error": str(e)}, 400)
             except Exception as e:
                 self.reply({"error": f"{type(e).__name__}: {e}"}, 500)
+
+    def book_kind() -> str:
+        """"Book 2 of 5": counted again at every look, since books can be added and moved while one is read."""
+        if not state.kind.startswith("Book ") or not state.running:
+            return state.kind
+        with lock:
+            ids = [q["id"] for q in items]
+        return f"Book {ids.index(state.book_id) + 1} of {len(ids)}" if state.book_id in ids else state.kind
 
     def run_queue() -> None:
         """Read the waiting books one after the other, in the order of the list."""
