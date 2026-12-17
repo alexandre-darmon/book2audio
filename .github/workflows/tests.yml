@@ -6,19 +6,13 @@ on:
 
 jobs:
   tests:
-    # Linux for every Python the app supports, and the Mac it is made for.
+    # Linux, for the oldest and the newest Python the app supports. The Mac is tested in mac.yml.
     # The voice models only install on Apple Silicon with a model download: the tests use a fake voice.
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: ubuntu-latest
-            python: "3.10"
-          - os: ubuntu-latest
-            python: "3.12"
-          - os: macos-latest
-            python: "3.12"
-    runs-on: ${{ matrix.os }}
+        python: ["3.10", "3.12"]
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6
