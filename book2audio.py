@@ -40,6 +40,7 @@ import webbrowser
 import xml.etree.ElementTree as ET
 import zipfile
 from contextlib import contextmanager
+from html import unescape
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -288,7 +289,7 @@ def read_epub(path: Path, min_chars: int = 500) -> Book:
         named = opf.find(".//{*}metadata/{*}meta[@name='cover']")
         images = [i for i in manifest if i.get("media-type", "") in ("image/jpeg", "image/png")]
         pick = next((i for i in images if "cover-image" in (i.get("properties") or "").split()), None) \
-            or (by_id.get(named.get("content")) if named is not None else None) \
+            or next((i for i in images if named is not None and i.get("id") == named.get("content")), None) \
             or next((i for i in images if "cover" in (i.get("id", "") + i.get("href", "")).lower()), None)
         if pick and pick.get("media-type") in ("image/jpeg", "image/png"):
             try:
@@ -343,7 +344,7 @@ def html_to_epub(html: Path, out: Path, fallback_title: str) -> None:
 
     def field(name: str, default: str = "") -> str:
         found = re.search(rf"<dc:{name}[^>]*>(.*?)</dc:{name}>", meta, re.S | re.I)
-        return re.sub(r"\s+", " ", found.group(1)).strip() if found else default
+        return unescape(re.sub(r"\s+", " ", found.group(1)).strip()) if found else default   # it is XML: "&amp;" is "&"
 
     def position(anchor: str) -> int:
         """Where the block holding this anchor starts, or -1."""
@@ -419,6 +420,7 @@ def kindle_to_epub(path: Path, out: Path) -> None:
     except ImportError:
         sys.exit(f"{path.suffix} files need Calibre to be converted first.\nInstall it with:  brew install --cask calibre")
     folder = ""
+    before = set(Path(tempfile.gettempdir()).glob("mobiex*"))     # on failure the unpacker does not say where it worked
     try:
         folder, found = mobi.extract(str(path))
         found = Path(found)
@@ -437,12 +439,17 @@ def kindle_to_epub(path: Path, out: Path) -> None:
     finally:
         if folder:
             shutil.rmtree(folder, ignore_errors=True)
+        else:
+            for left in set(Path(tempfile.gettempdir()).glob("mobiex*")) - before:
+                shutil.rmtree(left, ignore_errors=True)
 
 
 def to_epub(path: Path, workdir: Path) -> Path:
     """EPUB is used as is. Kindle formats are converted: with Calibre when it is installed, without it otherwise."""
     if path.suffix.lower() == ".epub":
         return path
+    if path.suffix.lower() not in (".azw3", ".azw", ".mobi", ".prc"):
+        sys.exit(f"{path.name} is not a book this app can read: use an EPUB, AZW3, MOBI or PDF file.")
     out = workdir / (path.stem + ".epub")
     tool = shutil.which("ebook-convert") or "/Applications/calibre.app/Contents/MacOS/ebook-convert"
     if not Path(tool).exists() or os.environ.get("BOOK2AUDIO_NO_CALIBRE"):
@@ -855,7 +862,7 @@ def roman(text: str) -> int | None:
 
 
 _FR_WORDS = [(r"\bMM\.", "Messieurs"), (r"\bMmes\b\.?", "Mesdames"), (r"\bMme\b\.?", "Madame"), (r"\bMlles\b\.?", "Mesdemoiselles"),
-             (r"\bMlle\b\.?", "Mademoiselle"), (r"\bM\.(?=\s+[A-ZÀ-Ý])", "Monsieur"), (r"\bDr\b\.?(?=\s+[A-ZÀ-Ý])", "Docteur"),
+             (r"\bMlle\b\.?", "Mademoiselle"), (r"\bM\.(?=\s+(?:[A-ZÀ-Ý]|(?:de|du|des|le|la|les|van|von)\b|[dl]['’]))", "Monsieur"), (r"\bDr\b\.?(?=\s+[A-ZÀ-Ý])", "Docteur"),
              (r"\bPr\b\.?(?=\s+[A-ZÀ-Ý])", "Professeur"), (r"\bMgr\b\.?", "Monseigneur"), (r"\bSte\b\.?(?=[\s-]+[A-ZÀ-Ý])", "Sainte"),
              (r"\bSt\b\.?(?=[\s-]+[A-ZÀ-Ý])", "Saint"), (r"\b[Nn]°\s*", "numéro "), (r"\bcf\.", "voir"), (r"\bp\.\s*(?=\d)", "page "),
              (r"\bav\. J\.-C\.", "avant Jésus-Christ"), (r"\bapr\. J\.-C\.", "après Jésus-Christ"), (r"\bc\.-à-d\.", "c'est-à-dire")]
@@ -1394,7 +1401,7 @@ def parse_selection(spec: str | None, total: int) -> list[int]:
 
 
 def safe_name(text: str) -> str:
-    return re.sub(r"\s+", " ", re.sub(r'[\\/:*?"<>|\x00-\x1f]', " ", text)).strip()[:80] or "untitled"
+    return re.sub(r"\s+", " ", re.sub(r'[\\/:*?"<>|\x00-\x1f]', " ", text)).strip()[:80].strip() or "untitled"
 
 
 def pick_format(wanted: str) -> str:
@@ -2263,7 +2270,10 @@ def main(argv: list[str] | None = None) -> int:
         sys.exit(f"File not found: {args.book}")
     book = open_book(args.book, args.min_chars)
 
-    selection = parse_selection(args.chapters, len(book.chapters))
+    try:
+        selection = parse_selection(args.chapters, len(book.chapters))
+    except ValueError:
+        sys.exit(f'--chapters "{args.chapters}" is not a list of chapters: write numbers and ranges, e.g. "1-3,7".')
     language = (args.lang or book.language or "en").lower()
     total_chars = sum(book.chapters[n - 1].chars for n in selection)
     print(f"{book.title}" + (f", {book.author}" if book.author else "") + f"  [{language}]")
@@ -2273,6 +2283,8 @@ def main(argv: list[str] | None = None) -> int:
     print(f"Selected: {len(selection)} chapters, about {total_chars / 900 / 60:.1f} hours of audio.")
     if args.list:
         return 0
+    if not selection:
+        sys.exit(f"No chapter matches --chapters {args.chapters}: this book has chapters 1 to {len(book.chapters)}.")
     out_dir = args.out or default_out(book)
     if args.compare:
         run_compare(sample_of(book, selection[0]), language, args, out_dir, [args.model] if args.model else None)
@@ -2645,7 +2657,10 @@ const WORDS = { ...MODELS_FR,
   "This book is being read right now.":"Ce livre est en cours de lecture.",
   "This model reads with a voice you give it: record or choose one first.":"Ce modèle lit avec une voix que vous lui donnez : enregistrez-en ou choisissez-en une d'abord." };
 Object.keys(LANGS).forEach(k => { WORDS[k] = LANGS[k][0].toUpperCase() + LANGS[k].slice(1); });
-Object.assign(WORDS, { Woman:"Femme", Man:"Homme" });
+Object.assign(WORDS, { Woman:"Femme", Man:"Homme", Casual:"Décontracté", Cheerful:"Enjoué", Default:"Par défaut", Neutral:"Neutre",
+  "Reading...":"Lecture...", "This book is no longer open. Drop it again.":"Ce livre n'est plus ouvert. Déposez-le à nouveau.",
+  "The queue has just changed. Try again.":"La file vient de changer. Réessayez.",
+  "No readable text found in this book (DRM-protected, or made of scanned images?).":"Aucun texte lisible dans ce livre (protégé par DRM, ou fait d'images scannées ?)." });
 const num = s => String(s).replace(".", ",");
 const RULES = [
   [/^(.+?), (recommended|too big for this Mac|tight on this Mac|no (\w+) voice)$/, (m, label, tail, lang) => !MODELS_FR[label] ? m :
@@ -2670,6 +2685,19 @@ const RULES = [
   [/^(\d+) books? waiting$/, (m, n) => `${n} livre${n === "1" ? "" : "s"} en attente`],
   [/^Book (\d+) of (\d+)$/, (m, a, b) => `Livre ${a} sur ${b}`],
   [/^Failed: (.*)$/s, (m, why) => `Échec : ${french(why)}`],
+  [/^Comparing models: (.+)$/, (m, model) => `Comparaison des modèles : ${french(model)}`],
+  // why a dropped book cannot be read: "scan.pdf: scan.pdf has no text..."
+  [/^(.+) holds pages as images or a PDF, not text that can be read aloud\.$/, (m, f) => `${f} contient des pages en images ou un PDF, pas un texte à lire à voix haute.`],
+  [/^(.+) is DRM-protected and cannot be read\.$/, (m, f) => `${f} est protégé par DRM et ne peut pas être lu.`],
+  [/^(.+) could not be opened \((.*)\)\. Converting it to EPUB with Calibre may work\.$/s, (m, f, e) => `${f} n'a pas pu être ouvert (${e}). Le convertir en EPUB avec Calibre peut marcher.`],
+  [/^(.+) is not a book this app can read: use an EPUB, AZW3, MOBI or PDF file\.$/, (m, f) => `${f} n'est pas un livre que l'app sait lire : utilisez un fichier EPUB, AZW3, MOBI ou PDF.`],
+  [/^(.+) is password-protected and cannot be read\.$/, (m, f) => `${f} est protégé par un mot de passe et ne peut pas être lu.`],
+  [/^(.+) is not a readable PDF file \((.*)\)\.$/s, (m, f, e) => `${f} n'est pas un fichier PDF lisible (${e}).`],
+  [/^(.+) has no text to read aloud: its pages are scanned images\. Run it through OCR first\.$/, (m, f) => `${f} n'a pas de texte à lire : ses pages sont des images scannées. Passez-le d'abord dans un logiciel de reconnaissance de texte (OCR).`],
+  [/^(.+) is not a readable EPUB file\.$/, (m, f) => `${f} n'est pas un fichier EPUB lisible.`],
+  [/^(\.\w+) files need Calibre to be converted first\.\s*Install it with:\s*(.+)$/s, (m, ext, how) => `Les fichiers ${ext} doivent d'abord être convertis avec Calibre. Installez-le avec : ${how}`],
+  [/^Calibre could not convert this file\.( The file is DRM-protected: Calibre cannot open it\.)?(.*)$/s, (m, drm, rest) => `Calibre n'a pas pu convertir ce fichier.${drm ? " Le fichier est protégé par DRM : Calibre ne peut pas l'ouvrir." : ""}${rest}`],
+  [/^([^:\n]+\.\w{2,5}): (.+)$/s, (m, f, why) => { const t = french(why); return t === why ? m : `${f} : ${t}`; }],
   [/^(.+), voice (\d+) of (\d+)$/, (m, model, a, b) => `${model}, voix ${a} sur ${b}`],
   [/^Create (all|the missing) (\d+) samples(?:, about (\d+) min)?$/, (m, which, n, min) => `Créer les ${n} échantillons${which === "all" ? "" : " manquants"}${min ? `, environ ${min} min` : ""}`],
   [/^Creating the sample of (.+)$/, (m, v) => `Création de l'échantillon de ${french(v)}`],
@@ -2918,7 +2946,7 @@ function upload(files) {
     }).finally(renderTabs);
   });
   renderTabs();
-  chain.finally(() => { if (errors.length) $("err").textContent = errors.join(" "); layout(); });
+  chain.finally(() => { if (errors.length) $("err").replaceChildren(...errors.map(t => Object.assign(document.createElement("div"), { textContent:t }))); layout(); });   // one line each, each translated
 }
 function settings() {
   const chapters = countSelected(); if (!chapters.length) { fail("Tick at least one chapter."); return null; }
@@ -3231,6 +3259,9 @@ def serve_ui(args, port: int = 8765, open_browser: bool = True) -> int:
         items: list[dict] = json.loads(QUEUE_FILE.read_text())
     except (OSError, ValueError):
         items = []
+    if not isinstance(items, list):                  # a file of another shape (edited, or from another version): set aside
+        items = []
+    items = [q for q in items if isinstance(q, dict) and all(isinstance(q.get(k), str) for k in ("id", "title", "epub", "out", "status"))]
     for item in items:
         if item.get("status") == "running":          # interrupted last time
             item["status"] = "waiting"
@@ -3287,6 +3318,13 @@ def serve_ui(args, port: int = 8765, open_browser: bool = True) -> int:
         def send_audio(self, path: Path):
             data = path.read_bytes()
             start, end = 0, len(data) - 1
+            past = re.match(r"bytes=(\d+)-", self.headers.get("Range", ""))
+            if past and int(past.group(1)) >= len(data):     # asks for what is past the end of the file
+                self.send_response(416)
+                self.send_header("Content-Range", f"bytes */{len(data)}")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
             rng = re.match(r"bytes=(\d*)-(\d*)", self.headers.get("Range", ""))
             if rng and (rng.group(1) or rng.group(2)):       # Safari only plays audio served in ranges
                 if rng.group(1):
@@ -3304,7 +3342,17 @@ def serve_ui(args, port: int = 8765, open_browser: bool = True) -> int:
             self.end_headers()
             self.wfile.write(data[start:end + 1])
 
+        def from_elsewhere(self) -> bool:
+            """Only this Mac may use the app: a web page renamed to point at it (DNS rebinding) is refused."""
+            host = (self.headers.get("Host") or "").lower()
+            if host and host not in (f"127.0.0.1:{port}", f"localhost:{port}", f"[::1]:{port}"):
+                self.reply({"error": "forbidden"}, 403)
+                return True
+            return False
+
         def do_GET(self):
+            if self.from_elsewhere():
+                return
             url = urlparse(self.path)
             if url.path == "/":
                 body = PAGE.encode()
@@ -3368,6 +3416,8 @@ def serve_ui(args, port: int = 8765, open_browser: bool = True) -> int:
                 self.reply({"error": "not found"}, 404)
 
         def do_POST(self):
+            if self.from_elsewhere():
+                return
             origin = self.headers.get("Origin")
             if origin and urlparse(origin).netloc != self.headers.get("Host"):
                 return self.reply({"error": "forbidden"}, 403)   # only this page may drive the app

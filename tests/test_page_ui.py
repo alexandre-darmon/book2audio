@@ -1,0 +1,496 @@
+"""The web page itself: its script parses, the French interface leaves nothing in English, and a real browser can set up several books and order the queue."""
+import argparse
+import json
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import threading
+import time
+import urllib.request
+from html.parser import HTMLParser
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import book2audio as b  # noqa: E402
+
+NODE = shutil.which("node")
+# On a developer's machine a missing tool skips these tests; in CI it fails them, so they never stop running unseen.
+IN_CI = bool(os.environ.get("CI"))
+if IN_CI and not NODE:
+    raise RuntimeError("node is needed in CI for the page tests")
+needs_node = pytest.mark.skipif(not NODE, reason="node is not installed")
+
+
+def skip_or_fail(message):
+    (pytest.fail if IN_CI else pytest.skip)(message)
+
+
+def playwright_api():
+    try:
+        import playwright.sync_api as api
+        return api
+    except ImportError:
+        skip_or_fail("the playwright package is not installed")
+
+HTML_PART, SCRIPT_REST = b.PAGE.split("<script>", 1)
+SCRIPT = SCRIPT_REST.split("</script>", 1)[0]
+
+
+# ---- helpers
+
+def french_of(texts, label=False):
+    """Runs the page's own french() in node, on many texts at once (one node start is ~50 ms)."""
+    # Everything the translation needs is defined before KEEP; the rest of the script wants a DOM.
+    code = SCRIPT[:SCRIPT.index("const KEEP")] + """
+const input = JSON.parse(require("fs").readFileSync(0, "utf8"));
+process.stdout.write(JSON.stringify(input.texts.map(t => french(t, input.label))));
+"""
+    out = subprocess.run([NODE, "-e", code], input=json.dumps({"texts": list(texts), "label": label}),
+                         capture_output=True, text=True, timeout=30)
+    assert out.returncode == 0, out.stderr
+    return json.loads(out.stdout)
+
+
+_cache = {}
+
+
+def fr(text, label=False):
+    if (text, label) not in _cache:
+        _cache[(text, label)] = french_of([text], label)[0]
+    return _cache[(text, label)]
+
+
+def still_english(text, label=False):
+    return fr(text, label) == text
+
+
+class PageText(HTMLParser):
+    """The text and spoken labels of the page as it is first drawn, outside the parts kept as the book wrote them."""
+    KEEP_IDS = {"log", "title", "tabs", "cscript", "chapters"}
+    VOID = {"meta", "link", "input", "img", "br", "hr", "source"}
+
+    def __init__(self):
+        super().__init__()
+        self.stack, self.texts, self.attrs, self.data_labels = [], [], [], []
+
+    def kept(self):
+        return any(tag in ("script", "style", "title") or i in self.KEEP_IDS for tag, i in self.stack)
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        if attrs.get("data-label"):
+            self.data_labels.append(attrs["data-label"])
+        if not self.kept():
+            self.attrs += [attrs[a] for a in ("title", "aria-label", "placeholder") if attrs.get(a)]
+        if tag not in self.VOID:
+            self.stack.append((tag, attrs.get("id")))
+
+    def handle_endtag(self, tag):
+        for k in range(len(self.stack) - 1, -1, -1):
+            if self.stack[k][0] == tag:
+                del self.stack[k:]
+                break
+
+    def handle_data(self, data):
+        if data.strip() and not self.kept():
+            self.texts.append(data)
+
+
+def page_text():
+    p = PageText()
+    p.feed(HTML_PART)
+    return p
+
+
+# ---- (1) the script itself
+
+@needs_node
+def test_the_page_script_parses(tmp_path):
+    # a syntax error anywhere in the script leaves the whole page blank and dead
+    js = tmp_path / "page.js"
+    js.write_text(SCRIPT, encoding="utf-8")
+    out = subprocess.run([NODE, "--check", str(js)], capture_output=True, text=True, timeout=30)
+    assert out.returncode == 0, out.stderr
+
+
+def test_one_script_and_the_page_is_closed():
+    assert b.PAGE.count("<script>") == 1 and b.PAGE.count("</script>") == 1
+    assert b.PAGE.rstrip().endswith("</html>")
+
+
+def test_every_element_the_script_uses_is_on_the_page():
+    # $("x") on a missing id throws on the first click or poll, and the page stops updating
+    used = set(re.findall(r'\$\("([\w-]+)"\)', SCRIPT)) | set(re.findall(r'getElementById\("([\w-]+)"\)', SCRIPT))
+    ids = set(re.findall(r'\bid="([\w-]+)"', HTML_PART))
+    assert used and not used - ids, sorted(used - ids)
+
+
+def test_ids_are_unique():
+    ids = re.findall(r'\bid="([\w-]+)"', HTML_PART)
+    assert len(ids) == len(set(ids)), sorted({i for i in ids if ids.count(i) > 1})
+
+
+def test_no_word_is_translated_twice():
+    # a key written twice in WORDS: JavaScript silently keeps the last one
+    words = SCRIPT[SCRIPT.index("const WORDS"):SCRIPT.index("Object.keys(LANGS)")]
+    keys = re.findall(r'"((?:[^"\\]|\\.)*)"\s*:', words)
+    assert len(keys) > 50 and len(keys) == len(set(keys))
+
+
+# ---- (2) French: the text drawn by the HTML
+
+SAME_IN_FRENCH = {"book2audio", "Pause", "Hindi"}      # written the same way in both languages
+
+@needs_node
+def test_every_text_of_the_page_is_french():
+    p = page_text()
+    texts = [t for t in p.texts if re.search(r"[A-Za-z]{2}", t) and t.strip() not in SAME_IN_FRENCH]
+    out = french_of(texts)
+    left = [t.strip() for t, f in zip(texts, out) if f == t]
+    assert len(texts) > 30 and not left, left
+
+
+@needs_node
+def test_every_spoken_label_of_the_page_is_french():
+    # titles, aria-labels and placeholders are read by VoiceOver: they are translated as labels
+    p = page_text()
+    labels = [a for a in p.attrs if a != "book2audio"]
+    out = french_of(labels, label=True)
+    left = [a for a, f in zip(labels, out) if f == a]
+    assert len(labels) > 8 and not left, left
+
+
+@needs_node
+def test_every_model_name_is_french():
+    # one named option per model the server knows, each shown in French
+    labels = page_text().data_labels
+    models = re.search(r'<select id="model">(.*?)</select>', HTML_PART).group(1)
+    assert sorted(re.findall(r'value="([^"]+)"', models)) == sorted(b.MODELS) and len(labels) == len(b.MODELS)
+    assert not [m for m, f in zip(labels, french_of(labels)) if f == m]
+
+
+@needs_node
+@pytest.mark.parametrize("tail, expected", [
+    (", recommended", "Rapide (Kokoro), recommandé"),
+    (", too big for this Mac", "Rapide (Kokoro), trop gros pour ce Mac"),
+    (", tight on this Mac", "Rapide (Kokoro), juste sur ce Mac"),
+    (", no Japanese voice", "Rapide (Kokoro), pas de voix en japonais"),
+])
+def test_model_choices_with_their_note(tail, expected):
+    # what fillModels() writes in each option of the model list
+    assert fr("Fast (Kokoro)" + tail) == expected
+
+
+@needs_node
+def test_every_language_is_french():
+    # the language list comes from the server's catalog
+    names = [n for n in b.LANGUAGES.values() if n not in SAME_IN_FRENCH]
+    assert not [n for n, f in zip(names, french_of(names)) if f == n]
+    assert fr("Japanese") == "Japonais"
+
+
+def voice_notes():
+    """The line under each voice, from the server's catalog."""
+    notes = sorted({n for m in b.VOICE_CATALOG.values() for rows in m.values() for _, _, n in rows if n})
+    return notes
+
+
+@needs_node
+@pytest.mark.parametrize("note", voice_notes())
+def test_every_voice_note_is_french(note):
+    assert not still_english(note)
+
+
+@needs_node
+def test_a_voice_note_with_several_parts():
+    assert fr("Woman, French, default") == "Femme, français, par défaut"
+    assert fr("Man, foreign accent") == "Homme, accent étranger"
+
+
+# ---- (2) French: what the script writes as the reading goes on
+
+SCRIPT_TEXTS = [
+    # queue: statuses, links, buttons, notes
+    "Waiting", "Reading now", "Ready", "Failed", "Start reading", "Resume reading", "Open folder", "Remove",
+    "Move up", "Move down", "Drag to change the order. The book being read stays where it is.",
+    "1 book waiting", "3 books waiting", "2 of 4 chapters", "Everything in the queue has been read.",
+    "Copied to iCloud Drive. On your iPhone: Files, iCloud Drive, Audiobooks, then open the .m4b file in an audiobook player.",
+    "The audiobook is the .m4b file in its folder.",
+    # tabs and the drop zone
+    "Add another ebook", "Reading 3 books...", "Reading la maison.pdf...",
+    "3 books to set up. Each one goes into the queue when you click Create the audiobook; the reading starts with the first.",
+    "2 books to set up. Each one goes into the queue when you click Add to the queue.",
+    # the book panel
+    "Create the audiobook", "Add to the queue", "Hide options", "Change", "To record", "done", "front matter",
+    "4 chapters, 2.5 h of audio.", "1 chapter, 12 min of audio.", " About 3 h to create on this Mac with this model.",
+    " Its speed on this Mac is not known yet: run a comparison to measure it.", " Tick at least one chapter.",
+    ", French according to the book", "Jeanne Exemple, saved in ~/Audiobooks/La Maison du quai",
+    # the reading panel
+    "Working", "Stopped on an error", "Show details", "Hide details", "Book 2 of 3", "Getting ready", "Preview",
+    "Comparing models", "Creating voice samples", "Creating a voice sample", "finishing", "estimating the time left...",
+    "About 1 h 05 min left (done around 14:30)", "37% of this chapter", "12% of this passage", "3 of 7 chapters done",
+    "Getting the voice model ready...", "Getting the voice model ready, about 30 s...", "Starting the reading...",
+    "About 2 h 10 min for the book (done around 21:05).", "Kokoro, voice 2 of 9",
+    # toasts
+    "Reading started: La Maison du quai", "Added to the queue: Deux", "The queue is finished.",
+    "Pausing after this passage. The position is saved.", "Voice saved: Marie. Press play to hear it read.",
+    "The sample of Marie is ready: press play.", "Deleted: Marie",
+    # comparison rows, voices, the Mac
+    "1.8x real time: 60 s of audio in 33 s", "Failed: This model is too big for this Mac.", "on Apple M2, 16 GB",
+    "Create all 9 samples, about 4 min", "Create the missing 3 samples", "Creating samples...", "Sample failed",
+    "No voice yet: add one below.", "Press play to hear a voice.", "14 s, that is enough",
+    "This recording lasts 45 seconds. 10 to 20 seconds of speech work best.", "Record again", "Stop",
+    # the page when the app is off or restarting
+    "Off", "On", "book2audio (off)",
+]
+
+
+@needs_node
+def test_text_written_by_the_script_is_french():
+    out = french_of(SCRIPT_TEXTS)
+    left = [t for t, f in zip(SCRIPT_TEXTS, out) if f == t]
+    assert not left, left
+
+
+@needs_node
+@pytest.mark.parametrize("text", ["Play Marie", "Stop Marie", "Move La Maison du quai up", "Move Deux down",
+                                  "Create and play the sample of Marie", "Creating the sample of Marie"])
+def test_button_labels_are_french(text):
+    assert not still_english(text, label=True)
+
+
+@needs_node
+def test_label_rules_leave_page_text_alone():
+    # "Play ..." is a button's spoken name; a chapter or a sentence on the page that starts with Play stays as it is
+    assert fr("Play it again, Sam") == "Play it again, Sam"
+    assert fr("Play it again, Sam", label=True).startswith("Écouter")
+
+
+@needs_node
+def test_numbers_and_spaces_follow_french_use():
+    assert fr("4 chapters, 2.5 h of audio.") == "4 chapitres, 2,5 h d'audio."
+    assert fr("1 chapter, 12 min of audio.") == "1 chapitre, 12 min d'audio."
+    assert fr("37% of this chapter") == "37 % de ce chapitre"
+    # the spaces around a sentence join it to the one before: they are kept
+    assert fr(" Tick at least one chapter.") == " Cochez au moins un chapitre."
+    assert fr("  Queue\n") == "  File d'attente\n"
+
+
+@needs_node
+def test_an_error_inside_failed_is_translated_too():
+    assert fr("Failed: Already working.") == "Échec : Déjà en cours."
+    assert fr("Failed: something only the book knows") == "Échec : something only the book knows"
+
+
+@needs_node
+@pytest.mark.parametrize("text", ["", "   ", "La Maison du quai", "Chapitre IV. La nuit", "50", "Neutral, Wizard"])
+def test_what_is_not_english_is_left_as_it_is(text):
+    # a book title, a number, or a list with an unknown word is not rewritten
+    assert fr(text) == text
+
+
+def server_errors():
+    """Every error message the server sends to the page, as written in book2audio.py."""
+    found = sorted(set(re.findall(r'self\.reply\(\{"error": "([^"]+)"\}', Path(b.__file__).read_text(encoding="utf-8"))))
+    internal = {"not found", "forbidden", "no cover"}       # never shown: the page asks only for what exists
+    return [e for e in found if e not in internal]
+
+
+@needs_node
+@pytest.mark.parametrize("error", server_errors())
+def test_every_server_error_is_french(error):
+    # these reach the page through fail() or "Failed: ..." in the queue
+    assert not still_english(error)
+    assert not still_english("Failed: " + error)
+
+
+def test_the_server_errors_are_found():
+    assert len(server_errors()) >= 10
+
+
+@needs_node
+def test_the_model_being_compared_is_french():
+    assert not still_english(f"Comparing models: {b.MODEL_LABELS['kokoro']}")
+
+
+@needs_node
+def test_a_comparison_row_being_read_is_french():
+    assert not still_english("Reading...")
+
+
+@needs_node
+def test_a_book_that_cannot_be_read_says_why_in_french():
+    # what upload() puts in #err for a scanned PDF
+    assert not still_english("scan.pdf: scan.pdf has no text to read aloud: its pages are scanned images. Run it through OCR first.")
+
+
+# ---- (3) the page in a real browser
+
+def launch_browser(p):
+    """The default Chromium, else the one named by B2A_CHROMIUM or found under /opt/pw-browsers, else skip."""
+    try:
+        return p.chromium.launch()
+    except Exception as first:
+        candidates = [os.environ.get("B2A_CHROMIUM", "")] + sorted(str(x) for x in Path("/opt/pw-browsers").glob("chromium-*/chrome-linux*/chrome"))
+        for exe in filter(None, candidates):
+            if Path(exe).exists():
+                try:
+                    return p.chromium.launch(executable_path=exe)
+                except Exception:
+                    continue
+        skip_or_fail(f"no browser for Playwright: {first}")
+
+
+@pytest.fixture(scope="module")
+def server(tmp_path_factory):
+    playwright_api()                                     # no browser driver: no server to start either
+    import pdf_fixtures
+    home = tmp_path_factory.mktemp("uihome")
+    patch = pytest.MonkeyPatch()
+    patch.setenv("HOME", str(home))
+    patch.setattr(b, "QUEUE_FILE", home / "Audiobooks" / ".queue.json")
+    patch.setattr(b, "load_published", lambda: None)            # no network
+    patch.setattr(b, "REPORT", b.REPORT)                         # serve_ui replaces it; later tests get the old one back
+    read = []
+
+    def fake_run_book(book, selection, language, args, out_dir):     # reads nothing, until it is paused
+        read.append((book.title, list(selection)))
+        b.REPORT.plan([{"n": n, "title": book.chapters[n - 1].title, "chars": 1000, "done": False} for n in selection])
+        while True:
+            b.REPORT.progress(1, 100, 0.1)
+            time.sleep(0.05)
+    patch.setattr(b, "run_book", fake_run_book)
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    args = argparse.Namespace(out=None, lang=None, model="pocket", voice=None, iphone=False, min_chars=500, speed=1.0,
+                              lang_code=None, no_titles=False, plain=False, format="m4a", no_m4b=False)
+    threading.Thread(target=b.serve_ui, args=(args, port, False), daemon=True).start()
+    url = f"http://127.0.0.1:{port}"
+    for _ in range(100):
+        try:
+            urllib.request.urlopen(url + "/status", timeout=1)
+            break
+        except OSError:
+            time.sleep(0.1)
+    books = []
+    for name in ("Un", "Deux", "Trois"):
+        path = home / f"{name.lower()}.pdf"
+        pdf_fixtures.make(str(path), outline=True, title=name)
+        books.append(str(path))
+    yield url, books, read
+    # The reading thread saves the queue once it stops: wait for it, so that it never writes to the real
+    # ~/Audiobooks after HOME and QUEUE_FILE are put back. Then /quit ends serve_ui and frees the port.
+    try:
+        urllib.request.urlopen(urllib.request.Request(url + "/stop", data=b"{}", method="POST"), timeout=5)
+        for _ in range(100):
+            if not status(url)["running"]:
+                break
+            time.sleep(0.05)
+        urllib.request.urlopen(urllib.request.Request(url + "/quit", data=b"{}", method="POST"), timeout=5)
+    except OSError:
+        pass
+    patch.undo()
+
+
+def status(url):
+    return json.loads(urllib.request.urlopen(url + "/status", timeout=5).read())
+
+
+def test_several_books_in_a_browser_in_french(server):
+    sync_api = playwright_api()
+    url, books, read = server
+    with sync_api.sync_playwright() as p:
+        browser = launch_browser(p)
+        try:
+            ctx = browser.new_context(locale="fr-FR")
+            page = ctx.new_page()
+            errors = []
+            page.on("pageerror", lambda e: errors.append(str(e)))
+            page.on("console", lambda m: errors.append(m.text) if m.type == "error" else None)
+            page.goto(url)
+            expect = sync_api.expect
+            expect(page.locator("#drop strong")).to_have_text("Déposez un livre numérique ici, ou cliquez pour en choisir un")
+            assert page.evaluate("document.documentElement.lang") == "fr"
+
+            # three books chosen at once: one tab each, the first one shown
+            page.set_input_files("#file", books)
+            tabs = page.locator("#tabs button")
+            expect(tabs).to_have_count(3)
+            expect(page.locator("#tabs button:not([disabled])")).to_have_count(3, timeout=20000)
+            expect(tabs).to_have_text(["Un", "Deux", "Trois"])          # book titles are not translated
+            expect(page.locator("#title")).to_have_text("Un")
+            expect(page.locator("#tabnote")).to_contain_text("3 livres à paramétrer")
+            expect(page.locator("#add")).to_have_text("Créer le livre audio")
+
+            # a chapter unticked on the first tab is still unticked after a look at another tab
+            boxes = page.locator("#chapters input")
+            ticked = [i + 1 for i in range(boxes.count()) if boxes.nth(i).is_checked()]
+            assert len(ticked) >= 2
+            dropped = ticked[1]
+            page.locator(f'#chapters input[value="{dropped}"]').uncheck()
+            tabs.nth(1).click()
+            expect(page.locator("#title")).to_have_text("Deux")
+            expect(page.locator(f'#chapters input[value="{dropped}"]')).to_be_checked()   # each tab has its own choice
+            tabs.nth(0).click()
+            expect(page.locator("#title")).to_have_text("Un")
+            expect(page.locator(f'#chapters input[value="{dropped}"]')).not_to_be_checked()
+
+            # Create: the reading starts, and the next tab opens
+            page.locator("#add").click()
+            expect(page.locator("#toast")).to_have_text("Lecture lancée : Un")
+            expect(page.locator("#title")).to_have_text("Deux")
+            expect(tabs).to_have_count(2)
+            expect(page.locator("#add")).to_have_text("Ajouter à la file")
+            page.locator("#add").click()
+            expect(page.locator("#toast")).to_have_text("Ajouté à la file : Deux")
+            expect(page.locator("#title")).to_have_text("Trois")
+            expect(page.locator("#tabs")).to_be_hidden()            # one book left: no tabs
+            page.locator("#add").click()
+            expect(page.locator("#book")).to_be_hidden()
+
+            # the queue, in French, the book being read first and fixed in place
+            rows = page.locator("#qlist .q")
+            expect(rows).to_have_count(3)
+            expect(rows.locator(".t")).to_have_text(["Un", "Deux", "Trois"])
+            expect(rows.nth(0)).to_have_class(re.compile(r"\brunning\b"), timeout=10000)
+            expect(rows.nth(0).locator(".what")).to_have_text("Lecture en cours")
+            expect(rows.nth(1).locator(".what")).to_have_text("En attente")
+            assert rows.nth(0).get_attribute("draggable") is None
+            expect(rows.nth(0).locator(".grip, .mv, .rm")).to_have_count(0)
+            expect(rows.nth(1)).to_have_attribute("draggable", "true")
+            expect(rows.nth(1).locator(".mv")).to_have_text(["Descendre"])
+            expect(rows.nth(2).locator(".mv")).to_have_text(["Monter"])
+            assert rows.nth(2).locator(".mv").get_attribute("aria-label") == "Monter Trois"
+            expect(page.locator("#nowkind")).to_have_text("Livre 1 sur 3")
+            # the row turns "running" just before the book is opened: run_book is called a moment later
+            for _ in range(100):
+                if read:
+                    break
+                time.sleep(0.05)
+            assert read and read[0] == ("Un", [n for n in ticked if n != dropped])
+
+            # a drag puts Trois before Deux
+            rows.nth(2).drag_to(rows.nth(1), target_position={"x": 20, "y": 3})
+            expect(rows.locator(".t")).to_have_text(["Un", "Trois", "Deux"])
+            assert [q["title"] for q in status(url)["queue"]] == ["Un", "Trois", "Deux"]
+
+            # and the Move links put it back
+            rows.nth(1).locator(".mv", has_text="Descendre").click()
+            expect(rows.locator(".t")).to_have_text(["Un", "Deux", "Trois"])
+            assert [q["title"] for q in status(url)["queue"]] == ["Un", "Deux", "Trois"]
+            expect(rows.nth(0).locator(".grip, .mv")).to_have_count(0)     # still not movable
+
+            # nothing on the page stayed in English
+            body = page.locator("main").inner_text()
+            for english in ("Waiting", "Reading now", "Move up", "Move down", "Remove", "Open folder", "Add another ebook", "Start reading"):
+                assert english not in body, english
+            assert not errors, errors
+        finally:
+            browser.close()
