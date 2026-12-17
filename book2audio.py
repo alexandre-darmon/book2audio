@@ -116,6 +116,35 @@ def _clean(text: str) -> str:
     return re.sub(r"\s+", " ", text).strip()
 
 
+# A page number of the printed book, as an EPUB marks it or prints it on a line of its own: "12", "[12]", "- 12 -", "p. 12".
+_PAGE_NUMBER = re.compile(r"[\[(\-–—\s]*(?:p(?:age|g)?\.?\s*)?(\d{1,4})[\])\-–—.\s]*", re.I)
+
+
+def _is_page_marker(tag) -> bool:
+    """<span epub:type="pagebreak" title="12">12</span>, <span class="pagenum">[12]</span>, <a id="page_12">12</a>..."""
+    kind = f"{tag.get('epub:type') or ''} {tag.get('role') or ''}".lower()
+    names = [*(tag.get("class") or []), tag.get("id") or ""]
+    if "pagebreak" not in kind and not any(re.search(r"page.?(?:num|number|no\b|break|marker)|^p(?:age|g)?[_-]?\d+$", n, re.I) for n in names):
+        return False
+    text = tag.get_text().strip()                    # a block holding the whole page is not a marker: only its number is
+    return not text or bool(_PAGE_NUMBER.fullmatch(text) or re.fullmatch(r"[\[(\-–—\s]*[ivxlcdm]+[\])\-–—.\s]*", text, re.I))
+
+
+def _drop_page_numbers(chapters: list["Chapter"]) -> None:
+    """Page numbers left as paragraphs of their own, as converted books often have them.
+    Only when they rise through the book: chapter or section numbers start again at 1, and stay."""
+    found = [(ci, pi, int(m.group(1))) for ci, c in enumerate(chapters) for pi, p in enumerate(c.paragraphs)
+             if (m := _PAGE_NUMBER.fullmatch(p))]
+    if len(found) < 3 or all(pi == 0 for _, pi, _ in found):     # numbers opening each chapter: the chapter's number
+        return
+    values = [v for *_, v in found]
+    if values.count(1) > 1 or sum(b > a for a, b in zip(values, values[1:])) < 0.8 * (len(values) - 1):
+        return
+    drop = {(ci, pi) for ci, pi, _ in found}
+    for ci, c in enumerate(chapters):
+        c.paragraphs = [p for pi, p in enumerate(c.paragraphs) if (ci, pi) not in drop]
+
+
 def _html_to_paragraphs(html: bytes) -> tuple[str | None, list[str]]:
     """Return (first heading, paragraphs) of one XHTML document."""
     from bs4 import BeautifulSoup
@@ -124,6 +153,8 @@ def _html_to_paragraphs(html: bytes) -> tuple[str | None, list[str]]:
     body = soup.body or soup
     # Things nobody wants read aloud: code, footnote markers, menus, tables.
     for tag in body.find_all(["script", "style", "nav", "table", "svg", "head"]):
+        tag.decompose()
+    for tag in body.find_all(_is_page_marker):        # the printed book's page numbers
         tag.decompose()
     for tag in body.find_all("sup"):
         mark = tag.get_text().strip()
@@ -239,6 +270,7 @@ def read_epub(path: Path, min_chars: int = 500) -> Book:
                 paragraphs = paragraphs[1:]   # the title is announced separately
             chapters.append(Chapter(title, paragraphs))
 
+    _drop_page_numbers(chapters)
     chapters = [c for c in chapters if c.chars >= min_chars]
     return Book(meta("title", path.stem), meta("creator", ""), meta("language", "en").lower(), chapters, cover, cover_ext)
 
@@ -1099,6 +1131,36 @@ def script_chars(script: list[tuple[str, float]]) -> int:
     return sum(len(text) for text, _ in script)
 
 
+LEVEL_RMS = 0.1                 # -20 dBFS while speaking: the usual level of an audiobook
+LEVEL_MAX_GAIN = 4.0            # at most 12 dB up or down: a whisper stays a whisper
+
+
+def level(audio, rate: int):
+    """Bring one passage to the same loudness as the others.
+
+    The voice model makes each passage on its own, and some come out quieter than
+    the rest. Only the moments with speech are measured, so a long silence does
+    not count as quiet, and peaks are never pushed past full scale."""
+    import numpy as np
+
+    if not len(audio) or not rate:
+        return audio
+    frame = max(1, rate // 50)                       # 20 ms
+    n = len(audio) // frame
+    if not n:
+        return audio
+    energy = np.sqrt(np.mean(audio[: n * frame].reshape(n, frame) ** 2, axis=1))
+    loud = energy[energy > energy.max() * 0.1]       # within 20 dB of the loudest moment: speech
+    rms = float(np.sqrt(np.mean(loud ** 2))) if len(loud) else 0.0
+    if rms < 1e-4:
+        return audio
+    gain = min(LEVEL_MAX_GAIN, max(1 / LEVEL_MAX_GAIN, LEVEL_RMS / rms))
+    peak = float(np.abs(audio).max()) * gain
+    if peak > 0.97:
+        gain *= 0.97 / peak
+    return (audio * gain).astype(np.float32)
+
+
 def render_chapter(synth, script: list[tuple[str, float]], pcm: Path, tracker: Tracker | None = None, resume: bool = True):
     """Read one chapter into a raw audio file, passage by passage.
 
@@ -1110,11 +1172,13 @@ def render_chapter(synth, script: list[tuple[str, float]], pcm: Path, tracker: T
     state_file = pcm.with_suffix(".json")
     key = f"{getattr(synth, 'key', '')}|{len(script)}|{script_chars(script)}"
     start, size, rate = 0, 0, 0
+    levelled = True
     if resume and pcm.exists() and state_file.exists():
         try:
             saved = json.loads(state_file.read_text())
             if saved["key"] == key and pcm.stat().st_size >= saved["bytes"]:   # same text, same voice
                 start, size, rate = saved["done"], saved["bytes"], saved["rate"]
+                levelled = saved.get("levelled", False)     # begun before passages were levelled: go on the same way
         except (ValueError, KeyError, OSError):
             pass
     if start:
@@ -1130,13 +1194,15 @@ def render_chapter(synth, script: list[tuple[str, float]], pcm: Path, tracker: T
                 tracker.start_clock()
             audio = synth.say(text)
             rate = synth.sample_rate
+            if levelled:
+                audio = level(audio, rate)
             data = np.concatenate([np.clip(audio, -1.0, 1.0), np.zeros(int(pause * rate), dtype=np.float32)])
             out.write((data * 32767).astype("<i2").tobytes())
             out.flush()
             size += 2 * len(data)
             new_samples += len(data)
             tmp = state_file.with_suffix(".json.tmp")
-            tmp.write_text(json.dumps({"key": key, "done": i, "bytes": size, "rate": rate}))
+            tmp.write_text(json.dumps({"key": key, "done": i, "bytes": size, "rate": rate, "levelled": levelled}))
             tmp.replace(state_file)
             if tracker:
                 tracker.add(len(text))

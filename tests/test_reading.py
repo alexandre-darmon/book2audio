@@ -110,3 +110,43 @@ def test_command_line_lists_pdf_chapters(tmp_path):
     result = subprocess.run([sys.executable, str(ROOT / "book2audio.py"), str(path), "--list"], capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
     assert "Chapitre IV. La nuit" in result.stdout
+
+
+def _epub(path, pages, numbers_alone=False):
+    """An EPUB whose chapters carry the printed book's page numbers, marked or as lines of their own."""
+    with zipfile.ZipFile(path, "w") as z:
+        z.writestr("mimetype", "application/epub+zip")
+        z.writestr("META-INF/container.xml", '<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">'
+                   '<rootfiles><rootfile full-path="book.opf" media-type="application/oebps-package+xml"/></rootfiles></container>')
+        z.writestr("book.opf", '<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="2.0">'
+                   '<metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Pages</dc:title><dc:language>fr</dc:language></metadata><manifest>'
+                   + "".join(f'<item id="c{i}" href="c{i}.xhtml" media-type="application/xhtml+xml"/>' for i in range(len(pages)))
+                   + '</manifest><spine>' + "".join(f'<itemref idref="c{i}"/>' for i in range(len(pages))) + '</spine></package>')
+        for i, body in enumerate(pages):
+            z.writestr(f"c{i}.xhtml", f'<html xmlns:epub="http://www.idpf.org/2007/ops"><body><h1>Chapitre {i + 1}</h1>{body}</body></html>')
+
+
+SENTENCE = "Il marchait le long du fleuve sans savoir où aller ce soir-là. "
+
+
+def test_epub_page_numbers_are_not_read(tmp_path):
+    path = tmp_path / "marked.epub"
+    _epub(path, [
+        f'<p>{SENTENCE * 8}<span epub:type="pagebreak" id="page12" title="12">12</span>{SENTENCE * 8}</p>'
+        f'<p>{SENTENCE * 6}<span class="pagenum"><a id="Page_13">[13]</a></span> {SENTENCE * 6}</p>'
+        f'<div role="doc-pagebreak" aria-label="14">14</div><p>{SENTENCE * 6}<a id="p15" class="calibre">15</a></p>',
+    ])
+    text = " ".join(b.open_book(path, 100).chapters[0].paragraphs)
+    assert not any(n in text for n in ("12", "13", "14", "15")), text
+
+    path = tmp_path / "alone.epub"                    # converted books: the number on a line of its own
+    _epub(path, [f"<p>{SENTENCE * 10}</p><p>{n}</p><p>{SENTENCE * 10}</p><p>- {n + 1} -</p><p>{SENTENCE * 10}</p>" for n in (21, 23, 25)])
+    for chapter in b.open_book(path, 100).chapters:
+        assert all(SENTENCE.strip() in p for p in chapter.paragraphs), chapter.paragraphs
+
+
+def test_section_numbers_are_kept(tmp_path):
+    path = tmp_path / "sections.epub"                 # 1, 2, 3 in every chapter: the author's own sections
+    _epub(path, ["".join(f"<p>{n}</p><p>{SENTENCE * 10}</p>" for n in (1, 2, 3)) for _ in range(3)])
+    for chapter in b.open_book(path, 100).chapters:
+        assert [p for p in chapter.paragraphs if p.isdigit()] == ["1", "2", "3"]
