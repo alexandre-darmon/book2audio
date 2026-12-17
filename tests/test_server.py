@@ -1,0 +1,682 @@
+"""The web page's server, through HTTP as the page uses it: books dropped, tabs, the queue, its file, and what it refuses."""
+import argparse
+import http.client
+import io
+import json
+import socket
+import tempfile
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+import zipfile
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import numpy as np
+import pytest
+import soundfile
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import book2audio as b  # noqa: E402
+import pdf_fixtures  # noqa: E402
+
+PNG = bytes.fromhex("89504e470d0a1a0a0000000d4948445200000001000000010806000000"
+                    "1f15c4890000000d49444154789c6360000002000154a24f5d0000000049454e44ae426082")
+TEXT = "<p>" + "Il était une fois une maison sur le quai, et personne ne savait qui l'habitait. " * 30 + "</p>"
+
+
+def epub_bytes(title="Le Quai", author="Jeanne Exemple", chapters=("Premier", "Second", "Troisième"), cover=True):
+    """A small EPUB in memory, with its cover when asked."""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr("mimetype", "application/epub+zip")
+        z.writestr("META-INF/container.xml", '<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">'
+                   '<rootfiles><rootfile full-path="book.opf" media-type="application/oebps-package+xml"/></rootfiles></container>')
+        items = "".join(f'<item id="c{i}" href="c{i}.xhtml" media-type="application/xhtml+xml"/>' for i in range(len(chapters)))
+        if cover:
+            items += '<item id="cover" href="cover.png" media-type="image/png" properties="cover-image"/>'
+            z.writestr("cover.png", PNG)
+        z.writestr("book.opf", '<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="2.0">'
+                   f'<metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>{title}</dc:title><dc:creator>{author}</dc:creator>'
+                   f'<dc:language>fr</dc:language></metadata><manifest>{items}</manifest><spine>'
+                   + "".join(f'<itemref idref="c{i}"/>' for i in range(len(chapters))) + '</spine></package>')
+        for i, name in enumerate(chapters):
+            z.writestr(f"c{i}.xhtml", f"<html><body><h1>{name}</h1>{TEXT}</body></html>")
+    return buf.getvalue()
+
+
+def free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def wait_until(check, timeout=10.0):
+    """Polls instead of sleeping a fixed time: the queue runs in another thread."""
+    end = time.time() + timeout
+    while time.time() < end:
+        value = check()
+        if value:
+            return value
+        time.sleep(0.05)
+    raise AssertionError("timed out")
+
+
+def start_server(port):
+    args = argparse.Namespace(out=None, lang=None, model="pocket", voice=None, iphone=False, min_chars=500, speed=1.0,
+                              lang_code=None, no_titles=False, plain=False, format="m4a", no_m4b=False)
+    thread = threading.Thread(target=b.serve_ui, args=(args, port, False), daemon=True)
+    thread.start()
+    url = f"http://127.0.0.1:{port}"
+
+    def up():
+        try:
+            return urllib.request.urlopen(url + "/status", timeout=1).status == 200
+        except OSError:
+            return False
+    wait_until(up)
+    return url, thread
+
+
+@pytest.fixture(scope="module")
+def app(tmp_path_factory):
+    home = tmp_path_factory.mktemp("home")
+    patch = pytest.MonkeyPatch()
+    patch.setenv("HOME", str(home))
+    patch.setenv("BOOK2AUDIO_NO_CALIBRE", "1")
+    # every file the app keeps under the home folder was located at import: point them all at the test home
+    patch.setattr(b, "QUEUE_FILE", home / "Audiobooks" / ".queue.json")
+    patch.setattr(b, "SPEEDS_FILE", home / "Audiobooks" / ".speeds.json")
+    patch.setattr(b, "LOAD_FILE", home / "Audiobooks" / ".load_times.json")
+    patch.setattr(b, "VOICE_DIR", home / "Audiobooks" / ".voices")
+    patch.setattr(b, "MY_VOICES", home / "Audiobooks" / ".voices" / "mine")
+    patch.setattr(b, "ICLOUD", home / "Library" / "Mobile Documents" / "com~apple~CloudDocs")
+    patch.setattr(b, "load_published", lambda: None)        # no network
+    patch.setattr(b, "notify", lambda message: None)
+
+    def fake_run_book(book, selection, language, args, out_dir):     # reads nothing, until it is stopped
+        b.REPORT.plan([{"n": n, "title": book.chapters[n - 1].title, "chars": 1000, "done": False} for n in selection])
+        while True:
+            b.REPORT.progress(1, 100, 0.1)
+            time.sleep(0.02)
+    patch.setattr(b, "run_book", fake_run_book)
+    url, thread = start_server(free_port())
+    pdf = home / "book.pdf"
+    pdf_fixtures.make(str(pdf), outline=True, title="Le Livre")
+    yield {"url": url, "home": home, "pdf": pdf.read_bytes(), "epub": epub_bytes(),
+           "bare": epub_bytes(title="Sans couverture", cover=False)}
+    # stop and close the server before the real home folder comes back, so it never writes there
+    idle(url)
+    call(url, "/quit")
+    thread.join(10)
+    patch.undo()
+
+
+def call(url, path, data=None, headers=None, raw=None):
+    body = raw if raw is not None else (json.dumps(data or {}).encode() if data is not None or path != "/status" else None)
+    req = urllib.request.Request(url + path, data=body, headers=headers or {}, method="POST" if body is not None else "GET")
+    try:
+        with urllib.request.urlopen(req, timeout=20) as r:
+            return r.status, json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        return e.code, json.loads(e.read())
+
+
+def get(url, path, headers=None):
+    req = urllib.request.Request(url + path, headers=headers or {})
+    try:
+        with urllib.request.urlopen(req, timeout=10) as r:
+            return r.status, dict(r.headers), r.read()
+    except urllib.error.HTTPError as e:
+        return e.code, dict(e.headers), e.read()
+
+
+def open_book(app, kind="pdf", name=None, background=False):
+    headers = {"X-Name": name or ("livre.pdf" if kind == "pdf" else "livre.epub")}
+    if background:
+        headers["X-Background"] = "1"
+    status, reply = call(app["url"], "/open", headers=headers, raw=app[kind])
+    assert status == 200, reply
+    return reply
+
+
+def alive(url):
+    return call(url, "/status")[0] == 200
+
+
+def idle(url):
+    call(url, "/stop")
+    wait_until(lambda: not call(url, "/status")[1]["running"])
+
+
+def clear_queue(url):
+    idle(url)
+    for q in call(url, "/status")[1]["queue"]:
+        call(url, "/queue/remove", {"id": q["id"]})
+    assert call(url, "/status")[1]["queue"] == []
+
+
+# ---- what the page reads ----
+
+def test_status_has_what_the_page_reads(app):
+    status, s = call(app["url"], "/status")
+    assert status == 200
+    for key in ("running", "lines", "i", "total", "error", "percent", "left", "current", "preview", "queue", "compare",
+                "segments", "speeds", "machine", "samples", "sample_errors", "my_voices", "boot", "kind", "title", "book_done"):
+        assert key in s, key
+    assert isinstance(s["queue"], list) and isinstance(s["lines"], list) and isinstance(s["boot"], str)
+    assert {"chip", "memory_gb"} <= set(s["machine"])
+    # the page tells a restart from the boot value: it must not change between two looks
+    assert call(app["url"], "/status")[1]["boot"] == s["boot"]
+
+
+def test_the_page_itself_is_served(app):
+    status, headers, body = get(app["url"], "/")
+    assert status == 200 and headers["Content-Type"].startswith("text/html")
+    assert int(headers["Content-Length"]) == len(body)
+    assert body.lstrip().lower().startswith(b"<!doctype html") and b"</html>" in body
+    # the page as a query string too (a reload with ?something)
+    assert get(app["url"], "/?x=1")[0] == 200
+
+
+def test_tab_icons_are_png(app):
+    for path in ("/favicon.ico", "/apple-touch-icon.png"):
+        status, headers, body = get(app["url"], path)
+        assert status == 200 and headers["Content-Type"] == "image/png" and body.startswith(b"\x89PNG")
+
+
+def test_unknown_paths_answer_404_in_json(app):
+    assert call(app["url"], "/nothing-here")[0] == 404           # POST
+    status, headers, body = get(app["url"], "/nothing-here")
+    assert status == 404 and json.loads(body)["error"]
+
+
+def test_status_is_not_shared_with_other_sites(app):
+    # no CORS header: a page from elsewhere cannot read what is being read
+    _, headers, _ = get(app["url"], "/status", headers={"Origin": "http://evil.example"})
+    assert not any(h.lower() == "access-control-allow-origin" for h in headers)
+
+
+# ---- books dropped on the page ----
+
+def test_open_a_pdf(app):
+    book = open_book(app, "pdf")
+    assert book["title"] == "Le Livre" and book["author"] == "Jeanne Exemple" and book["id"]
+    assert len(book["chapters"]) == 4
+    assert [c["n"] for c in book["chapters"]] == [1, 2, 3, 4]
+    for c in book["chapters"]:
+        assert {"n", "title", "minutes", "done", "skip"} <= set(c) and c["done"] is False
+    assert book["out"].startswith("~")                     # the home folder is not spelled out on the page
+    assert "languages" in book["catalog"] and "voices" in book["catalog"]
+
+
+def test_open_an_epub_with_its_cover(app):
+    book = open_book(app, "epub")
+    assert (book["title"], book["author"], book["language"]) == ("Le Quai", "Jeanne Exemple", "fr")
+    assert [c["title"] for c in book["chapters"]] == ["Premier", "Second", "Troisième"]
+    assert book["cover"] is True
+    status, headers, body = get(app["url"], "/cover")      # the cover of the book shown
+    assert status == 200 and headers["Content-Type"] == "image/png" and body == PNG
+
+
+def test_file_name_with_accents_and_spaces(app):
+    # the page sends the name percent-encoded: HTTP headers cannot carry it as is
+    book = open_book(app, "epub", name="Le%20Livre%20d%27%C3%A9t%C3%A9.epub")
+    assert book["title"] == "Le Quai"
+
+
+def test_file_name_cannot_climb_out_of_the_upload_folder(app):
+    # uploads go to a temporary folder of the app (book2audio-*/<draft>/name): the name is kept, the ../ dropped
+    tmp = Path(tempfile.gettempdir())
+    for leftover in (tmp / "escaped.pdf", tmp.parent / "escaped.pdf"):
+        leftover.unlink(missing_ok=True)
+    open_book(app, "pdf", name="..%2F..%2F..%2Fescaped.pdf")
+    assert list(tmp.glob("book2audio-*/*/escaped.pdf"))
+    assert not (tmp / "escaped.pdf").exists() and not (tmp.parent / "escaped.pdf").exists()
+    assert alive(app["url"])
+
+
+@pytest.mark.parametrize("name,data", [
+    ("broken.pdf", b"%PDF-1.4\nthis is not really a pdf"),
+    ("broken.epub", b"PK\x03\x04 not a zip at all"),
+    ("empty.epub", b""),
+    ("notes.txt", b"Just some text, not an ebook."),
+    ("archive.epub", None),                                   # a real zip, but no EPUB inside
+    ("empty.pdf", b""),
+    ("report.docx", None),                                    # not an ebook format
+])
+def test_a_broken_file_gives_a_clear_error_and_the_server_lives_on(app, name, data):
+    if data is None:
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as z:
+            z.writestr("readme.txt", "hello")
+        data = buf.getvalue()
+    status, reply = call(app["url"], "/open", headers={"X-Name": name}, raw=data)
+    # a message for the user, naming the file, not a crash report
+    assert status == 400 and name in reply["error"], reply
+    assert alive(app["url"])
+    open_book(app, "pdf")                                     # and the next book still opens
+
+
+def test_broken_epub_says_so(app):
+    status, reply = call(app["url"], "/open", headers={"X-Name": "broken.epub"}, raw=b"PK\x03\x04 garbage")
+    assert status == 400 and "broken.epub" in reply["error"] and "EPUB" in reply["error"]
+
+
+def test_many_books_dropped_at_once_do_not_crash(app):
+    # the page sends every dropped file at the same time: PDFs read in parallel once crashed the PDF library
+    jobs = [("pdf", f"b{i}.pdf") for i in range(6)] + [("epub", f"b{i}.epub") for i in range(6)]
+    with ThreadPoolExecutor(12) as pool:
+        replies = list(pool.map(lambda j: call(app["url"], "/open", headers={"X-Name": j[1], "X-Background": "1"}, raw=app[j[0]]), jobs))
+    assert all(s == 200 for s, _ in replies), [r for s, r in replies if s != 200]
+    assert len({r["id"] for _, r in replies}) == 12
+    assert all(len(r["chapters"]) in (3, 4) for _, r in replies)
+    assert call(app["url"], "/discard", {"ids": [r["id"] for _, r in replies]})[0] == 200
+    assert alive(app["url"])
+
+
+# ---- tabs ----
+
+def test_select_and_discard(app):
+    shown = open_book(app, "bare")                        # an EPUB without a cover
+    other = open_book(app, "epub", background=True)
+    # the book in the background did not replace the shown one
+    assert get(app["url"], "/cover")[0] == 404
+    assert call(app["url"], "/select", {"id": other["id"]})[0] == 200
+    assert get(app["url"], "/cover")[2] == PNG
+    assert call(app["url"], "/select", {"id": "no-such-tab"})[0] == 404
+    assert call(app["url"], "/discard", {"id": other["id"]})[0] == 200
+    assert get(app["url"], "/cover")[0] == 404              # the shown book was the one closed
+    assert call(app["url"], "/discard", {"id": other["id"]})[0] == 200    # twice is harmless
+    assert call(app["url"], "/discard", raw=b"")[0] == 200                # the page leaving, nothing to say
+    call(app["url"], "/discard", {"id": shown["id"]})
+
+
+def test_nothing_shown_means_choose_a_book(app):
+    book = open_book(app, "pdf")
+    call(app["url"], "/discard", {"id": book["id"]})
+    for path in ("/queue/add", "/preview", "/compare"):
+        status, reply = call(app["url"], path, {"chapters": [1]})
+        assert status == 400 and "Choose a book" in reply["error"], path
+    assert not call(app["url"], "/status")[1]["running"]
+
+
+# ---- the queue ----
+
+def test_add_then_remove(app):
+    url = app["url"]
+    clear_queue(url)
+    book = open_book(app, "pdf")
+    # chapters the book does not have are left out, not read
+    assert call(url, "/queue/add", {"id": book["id"], "chapters": [0, 3, 2, 99, -1], "model": "pocket", "lang": "fr"})[0] == 200
+    s = call(url, "/status")[1]
+    assert len(s["queue"]) == 1
+    item = s["queue"][0]
+    assert (item["title"], item["status"], item["chapters"], item["done"]) == ("Le Livre", "waiting", 2, 0)
+    saved = json.loads(b.QUEUE_FILE.read_text())
+    assert saved[0]["chapters"] == [2, 3] and Path(saved[0]["epub"]).is_file()   # the book is kept for later
+    # the tab is gone once its book is queued
+    assert call(url, "/select", {"id": book["id"]})[0] == 404
+    assert call(url, "/queue/remove", {"id": "not-in-the-queue"})[0] == 200
+    assert len(call(url, "/status")[1]["queue"]) == 1
+    assert call(url, "/queue/remove", {"id": item["id"]})[0] == 200
+    assert call(url, "/status")[1]["queue"] == [] and json.loads(b.QUEUE_FILE.read_text()) == []
+
+
+def test_adding_the_same_book_again_replaces_it(app):
+    url = app["url"]
+    clear_queue(url)
+    call(url, "/queue/add", {"id": open_book(app, "pdf")["id"], "chapters": [1]})
+    time.sleep(0.002)                                      # ids are milliseconds
+    call(url, "/queue/add", {"id": open_book(app, "pdf")["id"], "chapters": [1, 2, 3]})
+    queue = call(url, "/status")[1]["queue"]
+    assert len(queue) == 1 and queue[0]["chapters"] == 3
+    clear_queue(url)
+
+
+def test_queued_epub_keeps_its_cover(app):
+    url = app["url"]
+    clear_queue(url)
+    call(url, "/queue/add", {"id": open_book(app, "epub")["id"], "chapters": [1]})
+    item = call(url, "/status")[1]["queue"][0]
+    assert item["cover"] is True
+    status, headers, body = get(url, f"/cover?id={item['id']}")
+    assert status == 200 and body == PNG
+    clear_queue(url)
+
+
+def test_running_book_cannot_be_removed_and_start_twice_is_refused(app):
+    url = app["url"]
+    clear_queue(url)
+    for kind in ("pdf", "epub"):
+        call(url, "/queue/add", {"id": open_book(app, kind)["id"], "chapters": [1, 2]})
+    assert call(url, "/queue/start")[0] == 200
+    assert call(url, "/queue/start")[0] == 409
+    # the book is marked running a moment before its chapters are planned: wait for both
+    s = wait_until(lambda: (lambda s: s if s["segments"] and any(q["status"] == "running" for q in s["queue"]) else None)(call(url, "/status")[1]))
+    running = next(q for q in s["queue"] if q["status"] == "running")
+    assert s["running"] and s["kind"] == "Book 1 of 2" and s["title"] == running["title"]
+    assert [seg["n"] for seg in s["segments"]] == [1, 2]
+    assert json.loads(b.QUEUE_FILE.read_text())[0]["status"] == "running"
+    # removing the book being read does nothing
+    assert call(url, "/queue/remove", {"id": running["id"]})[0] == 200
+    assert any(q["id"] == running["id"] for q in call(url, "/status")[1]["queue"])
+    # queueing it again while it is read is refused too
+    status, reply = call(url, "/queue/add", {"id": open_book(app, "pdf")["id"], "chapters": [1]})
+    assert status == 409 and "being read" in reply["error"]
+    # nothing else may start meanwhile
+    assert call(url, "/preview", {"chapters": [1]})[0] == 409
+    assert call(url, "/compare", {"chapters": [1]})[0] == 409
+    assert call(url, "/voices", {"model": "pocket", "lang": "fr", "voices": ["x"]})[0] == 409
+    assert call(url, "/myvoice/delete", {"id": "x"})[0] == 409
+    # Stop: the book goes back to waiting, at its place, and the page sees nothing running
+    idle(url)
+    s = call(url, "/status")[1]
+    assert [q["status"] for q in s["queue"]] == ["waiting", "waiting"] and s["segments"] == []
+    assert [q["status"] for q in json.loads(b.QUEUE_FILE.read_text())] == ["waiting", "waiting"]
+    assert any("Stopped" in line for line in s["lines"])
+    clear_queue(url)
+
+
+def test_a_book_that_cannot_be_opened_does_not_block_the_next(app):
+    url = app["url"]
+    clear_queue(url)
+    call(url, "/queue/add", {"id": open_book(app, "epub")["id"], "chapters": [1]})
+    call(url, "/queue/add", {"id": open_book(app, "pdf")["id"], "chapters": [1]})
+    first = json.loads(b.QUEUE_FILE.read_text())[0]
+    Path(first["epub"]).unlink()                           # the kept copy was deleted meanwhile
+    call(url, "/queue/start")
+    s = wait_until(lambda: (lambda s: s if [q["status"] for q in s["queue"]] == ["error", "running"] else None)(call(url, "/status")[1]))
+    assert s["queue"][0]["note"]
+    idle(url)
+    # an explicit start is also a retry: the book in error is waiting again
+    call(url, "/queue/start")
+    wait_until(lambda: call(url, "/status")[1]["queue"][1]["status"] == "running")
+    assert call(url, "/status")[1]["queue"][0]["status"] == "error"   # tried again, still missing
+    clear_queue(url)
+
+
+def test_start_with_an_empty_queue_finishes_at_once(app):
+    url = app["url"]
+    clear_queue(url)
+    assert call(url, "/queue/start")[0] == 200
+    s = wait_until(lambda: (lambda s: s if not s["running"] else None)(call(url, "/status")[1]))
+    assert not s["error"] and "The queue is finished." in s["lines"]
+
+
+def test_queue_order_validation(app):
+    url = app["url"]
+    clear_queue(url)
+    for kind in ("pdf", "epub"):
+        call(url, "/queue/add", {"id": open_book(app, kind)["id"], "chapters": [1]})
+        time.sleep(0.002)
+    a, c = [q["id"] for q in call(url, "/status")[1]["queue"]]
+    assert call(url, "/queue/order", {"ids": [c, a]})[0] == 200
+    assert [q["id"] for q in call(url, "/status")[1]["queue"]] == [c, a]
+    assert [q["id"] for q in json.loads(b.QUEUE_FILE.read_text())] == [c, a]
+    # an order that does not name exactly the waiting books is refused, and changes nothing
+    for wrong in ([c], [c, a, "ghost"], [c, c], [], None):
+        status, reply = call(url, "/queue/order", {"ids": wrong})
+        assert status == 409 and "changed" in reply["error"], wrong
+        assert [q["id"] for q in call(url, "/status")[1]["queue"]] == [c, a]
+    # a body that is not JSON is an error, not a crash
+    status, reply = call(url, "/queue/order", raw=b"{not json")
+    assert status in (400, 500) and reply["error"]
+    assert alive(url)
+    clear_queue(url)
+
+
+def test_order_of_an_empty_queue(app):
+    url = app["url"]
+    clear_queue(url)
+    assert call(url, "/queue/order", {"ids": []})[0] == 200
+
+
+# ---- the queue file ----
+
+def test_queue_file_comes_back_after_a_restart(app, tmp_path, monkeypatch):
+    # a second server, as after a crash: the book that was being read is waiting again, at its place
+    monkeypatch.setattr(b, "REPORT", b.REPORT)              # the second server replaces it: give it back after
+    queue_file = tmp_path / ".queue.json"
+    out = tmp_path / "Livre"
+    out.mkdir()
+    (out / "01 - Premier.m4a").write_bytes(b"x")
+    rows = [{"id": "1", "title": "Un", "epub": str(out / ".source.epub"), "out": str(out), "chapters": [1, 2],
+             "status": "running", "note": ""},
+            {"id": "2", "title": "Deux", "epub": str(out / ".source.epub"), "out": str(tmp_path / "Deux"), "chapters": [1],
+             "status": "done", "note": ""},
+            {"id": "3", "title": "Trois", "epub": str(out / ".source.epub"), "out": str(tmp_path / "Trois"), "chapters": [1],
+             "status": "error", "note": "boom"}]
+    queue_file.write_text(json.dumps(rows))
+    monkeypatch.setattr(b, "QUEUE_FILE", queue_file)
+    url, thread = start_server(free_port())
+    try:
+        queue = call(url, "/status")[1]["queue"]
+        assert [(q["id"], q["status"]) for q in queue] == [("1", "waiting"), ("2", "done"), ("3", "error")]
+        assert queue[0]["done"] == 1 and queue[0]["chapters"] == 2        # the chapter already made is counted
+        assert queue[2]["note"] == "boom"
+    finally:
+        call(url, "/quit")
+        thread.join(10)
+    assert not thread.is_alive()
+
+
+def start_on(queue_file, monkeypatch):
+    """A second server on its own queue file; whatever it raises while starting is returned, not lost in its thread."""
+    monkeypatch.setattr(b, "REPORT", b.REPORT)              # the second server replaces it: give it back after
+    monkeypatch.setattr(b, "QUEUE_FILE", queue_file)
+    port = free_port()
+    args = argparse.Namespace(out=None, lang=None, model="pocket", voice=None, iphone=False, min_chars=500, speed=1.0,
+                              lang_code=None, no_titles=False, plain=False, format="m4a", no_m4b=False)
+    errors = []
+
+    def run():
+        try:
+            b.serve_ui(args, port, False)
+        except BaseException as e:                          # noqa: BLE001  the test reports it
+            errors.append(e)
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    url = f"http://127.0.0.1:{port}"
+    wait_until(lambda: errors or alive_quietly(url))
+    return url, thread, errors
+
+
+def stop_server(url, thread, errors):
+    if not errors:
+        call(url, "/quit")
+    thread.join(10)
+    assert not thread.is_alive()
+
+
+@pytest.mark.parametrize("content", ["{not json", "", "[{\"id\": \"1\", \"tit"])   # a write cut short, an empty file
+def test_a_damaged_queue_file_does_not_stop_the_app(app, tmp_path, monkeypatch, content):
+    queue_file = tmp_path / ".queue.json"
+    queue_file.write_text(content)
+    url, thread, errors = start_on(queue_file, monkeypatch)
+    try:
+        assert not errors, errors
+        assert call(url, "/status")[1]["queue"] == []
+    finally:
+        stop_server(url, thread, errors)
+
+
+@pytest.mark.parametrize("content", ["null", "{\"books\": []}", "[1]"])
+def test_a_queue_file_of_the_wrong_shape_does_not_stop_the_app(app, tmp_path, monkeypatch, content):
+    queue_file = tmp_path / ".queue.json"
+    queue_file.write_text(content)
+    url, thread, errors = start_on(queue_file, monkeypatch)
+    try:
+        assert not errors, errors
+        assert call(url, "/status")[1]["queue"] == []
+    finally:
+        stop_server(url, thread, errors)
+
+
+def alive_quietly(url):
+    try:
+        return alive(url)
+    except OSError:
+        return False
+
+
+# ---- who may drive the app ----
+
+@pytest.mark.parametrize("origin", ["http://evil.example", "null", "http://localhost.evil.example",
+                                    "https://127.0.0.1.evil.example"])
+def test_another_site_cannot_drive_the_app(app, origin):
+    url = app["url"]
+    clear_queue(url)
+    call(url, "/queue/add", {"id": open_book(app, "pdf")["id"], "chapters": [1]})
+    status, reply = call(url, "/queue/start", headers={"Origin": origin})
+    assert status == 403 and reply["error"] == "forbidden"
+    assert call(url, "/open", headers={"Origin": origin, "X-Name": "x.pdf"}, raw=app["pdf"])[0] == 403
+    assert call(url, "/quit", headers={"Origin": origin})[0] == 403
+    assert not call(url, "/status")[1]["running"] and alive(url)
+    clear_queue(url)
+
+
+def test_the_page_itself_may_drive_the_app(app):
+    url = app["url"]
+    assert call(url, "/stop", headers={"Origin": url})[0] == 200
+    # and requests sent without an Origin (the command line, curl) are allowed
+    assert call(url, "/stop")[0] == 200
+
+
+def test_a_rebound_host_cannot_drive_the_app(app):
+    port = app["url"].rsplit(":", 1)[1]
+    conn = http.client.HTTPConnection("127.0.0.1", int(port), timeout=10)
+    conn.request("POST", "/stop", body=b"{}", headers={"Host": f"evil.example:{port}", "Origin": f"http://evil.example:{port}"})
+    status = conn.getresponse().status
+    conn.close()
+    assert status == 403
+
+
+# ---- files served ----
+
+def test_audio_is_served_in_ranges_and_never_outside_the_book(app):
+    url = app["url"]
+    open_book(app, "pdf")
+    out = app["home"] / "Audiobooks" / "Le Livre"
+    out.mkdir(parents=True, exist_ok=True)
+    data = bytes(range(256)) * 4
+    (out / "01 - Premier.m4a").write_bytes(data)
+    (out.parent / "secret.m4a").write_bytes(b"secret")
+    (app["home"] / "secret.wav").write_bytes(b"secret")
+
+    status, headers, body = get(url, "/audio?f=01%20-%20Premier.m4a")
+    assert status == 200 and body == data and headers["Content-Type"] == "audio/mp4" and headers["Accept-Ranges"] == "bytes"
+    # Safari asks for parts of the file
+    status, headers, body = get(url, "/audio?f=01%20-%20Premier.m4a", headers={"Range": "bytes=10-19"})
+    assert status == 206 and body == data[10:20] and headers["Content-Range"] == f"bytes 10-19/{len(data)}"
+    status, headers, body = get(url, "/audio?f=01%20-%20Premier.m4a", headers={"Range": "bytes=1000-"})
+    assert status == 206 and body == data[1000:]
+    status, headers, body = get(url, "/audio?f=01%20-%20Premier.m4a", headers={"Range": "bytes=-24"})
+    assert status == 206 and body == data[-24:]
+    status, headers, body = get(url, "/audio?f=01%20-%20Premier.m4a", headers={"Range": "bytes=0-99999"})
+    assert status == 206 and body == data                 # an end past the file is the end of the file
+
+    for name in ("../secret.m4a", "..%2Fsecret.m4a", "../../secret.wav", "%2e%2e/%2e%2e/secret.wav",
+                 str(app["home"] / "secret.wav"), "", ".", ".."):
+        status, _, body = get(url, f"/audio?f={name}")
+        assert status == 404 and b"secret" not in body, name
+
+
+def test_audio_range_past_the_end(app):
+    url = app["url"]
+    open_book(app, "pdf")
+    out = app["home"] / "Audiobooks" / "Le Livre"
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "short.m4a").write_bytes(b"0123456789")
+    port = int(url.rsplit(":", 1)[1])
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    conn.request("GET", "/audio?f=short.m4a", headers={"Range": "bytes=100-200"})
+    status = conn.getresponse().status
+    conn.close()
+    assert status == 416
+
+
+def test_cover_and_voice_refuse_paths(app):
+    url = app["url"]
+    secret = app["home"] / "secret.png"
+    secret.write_bytes(b"secret")
+    book = open_book(app, "bare")                         # shown, and without a cover
+    # the id only ever names a book of the queue, never a path
+    for path in ("/cover?id=../secret.png", f"/cover?id={secret}", "/cover?id=..%2F..%2Fsecret.png",
+                 "/voice?s=../../secret", f"/voice?s={secret.with_suffix('')}", "/voice?s="):
+        status, _, body = get(url, path)
+        assert status == 404 and b"secret" not in body, path
+    call(url, "/discard", {"id": book["id"]})
+
+
+def test_a_voice_sample_made_earlier_is_played(app):
+    url = app["url"]
+    voices = app["home"] / "Audiobooks" / ".voices"
+    voices.mkdir(parents=True, exist_ok=True)
+    (voices / "pocket--fr--alba.wav").write_bytes(b"RIFF....WAVE")
+    status, headers, body = get(url, "/voice?s=pocket--fr--alba")
+    assert status == 200 and headers["Content-Type"] == "audio/wav" and body == b"RIFF....WAVE"
+    assert "pocket--fr--alba" in call(url, "/status")[1]["samples"]
+
+
+# ---- the user's own voice ----
+
+def wav(seconds):
+    buf = io.BytesIO()
+    t = np.arange(int(24000 * seconds)) / 24000
+    soundfile.write(buf, (0.2 * np.sin(2 * np.pi * 220 * t)).astype(np.float32), 24000, format="WAV")
+    return buf.getvalue()
+
+
+def test_my_voice_needs_consent(app):
+    url = app["url"]
+    for headers in ({}, {"X-Consent": "no"}, {"X-Consent": "YES "}):
+        status, reply = call(url, "/myvoice", headers={"X-Name": "Moi", "X-Ext": "wav", **headers}, raw=wav(8))
+        assert status == 400 and "Confirm" in reply["error"]
+    mine = app["home"] / "Audiobooks" / ".voices" / "mine"
+    assert not mine.exists() or not list(mine.iterdir())   # nothing was kept
+    assert call(url, "/status")[1]["my_voices"] == []
+
+
+def test_my_voice_kept_then_deleted(app):
+    url = app["url"]
+    idle(url)
+    consent = {"X-Consent": "yes", "X-Ext": "wav"}
+    status, reply = call(url, "/myvoice", headers={"X-Name": "..%2F..%2FMa%20voix%20%C3%A0%20moi", **consent}, raw=wav(8))
+    assert status == 200, reply
+    voice = reply["voice"]
+    assert voice["id"] == "ma-voix-a-moi" and voice["name"] == "../../Ma voix à moi"   # the file name is made safe
+    mine = app["home"] / "Audiobooks" / ".voices" / "mine"
+    assert (mine / "ma-voix-a-moi.wav").is_file() and not list(mine.glob(".tmp-*"))
+    assert {"id": "ma-voix-a-moi", "name": "../../Ma voix à moi"} in call(url, "/status")[1]["my_voices"]
+    # a second voice with the same name does not replace the first
+    assert call(url, "/myvoice", headers={"X-Name": "Ma%20voix%20%C3%A0%20moi", **consent}, raw=wav(6))[1]["voice"]["id"] == "ma-voix-a-moi-2"
+    # deleting something that is not a voice name does nothing
+    assert call(url, "/myvoice/delete", {"id": "../mine/ma-voix-a-moi"})[0] == 200
+    assert (mine / "ma-voix-a-moi.wav").is_file()
+    assert call(url, "/myvoice/delete", {"id": "ma-voix-a-moi"})[0] == 200
+    assert not (mine / "ma-voix-a-moi.wav").exists() and not (mine / "ma-voix-a-moi.json").exists()
+    call(url, "/myvoice/delete", {"id": "ma-voix-a-moi-2"})     # leave no voice behind for the other tests
+    assert call(url, "/status")[1]["my_voices"] == []
+
+
+@pytest.mark.parametrize("data,words", [(b"not a sound at all", "not a recording"), (None, "lasts 2 seconds")])
+def test_my_voice_that_cannot_be_used(app, data, words):
+    data = wav(2) if data is None else data
+    status, reply = call(app["url"], "/myvoice", headers={"X-Consent": "yes", "X-Name": "Court", "X-Ext": "wav"}, raw=data)
+    assert status == 400 and words in reply["error"]
+    mine = app["home"] / "Audiobooks" / ".voices" / "mine"
+    assert not list(mine.glob("court*")) and not list(mine.glob(".tmp-*"))   # nothing half made is left
+
+
+def test_voices_unknown_are_refused(app):
+    url = app["url"]
+    idle(url)
+    for job in ({"model": "pocket", "lang": "fr", "voices": ["nobody"]}, {"model": "nope", "lang": "fr", "voices": ["x"]},
+                {"model": "clone", "lang": "fr", "voices": ["not-mine"]}, {}):
+        status, reply = call(url, "/voices", job)
+        assert status == 400 and reply["error"], job
+    assert not call(url, "/status")[1]["running"]

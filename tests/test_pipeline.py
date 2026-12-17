@@ -1,0 +1,677 @@
+"""The audio pipeline with a fake voice: passages to raw audio, resuming, encoding, the .m4b, and a whole book."""
+import argparse
+import json
+import math
+import re
+import subprocess
+import sys
+import threading
+import zipfile
+from pathlib import Path
+
+import numpy as np
+import pytest
+import imageio_ffmpeg
+import soundfile as sf
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import book2audio as b  # noqa: E402
+import pdf_fixtures  # noqa: E402
+
+FFMPEG = imageio_ffmpeg.get_ffmpeg_exe()
+RATE = 8000          # low rate: short files, fast encodes, still real audio
+
+
+class FakeVoice:
+    """Stands in for a voice model: a short tone per passage, its pitch and length taken from the text,
+    so the same text always gives the same samples. Can stop the job at a given passage, as the page does."""
+
+    def __init__(self, key="fake|estelle", stop_at=None, rate=RATE):
+        self.key, self.stop_at, self.sample_rate = key, stop_at, rate
+        self.said: list[str] = []
+
+    def say(self, text):
+        if self.stop_at is not None and len(self.said) + 1 == self.stop_at:
+            self.stop_at = None
+            raise b.Stopped()
+        self.said.append(text)
+        seconds = 0.05 + 0.0008 * len(text)
+        freq = 200 + sum(map(ord, text)) % 300            # not hash(): it changes from one run to the next
+        t = np.arange(int(seconds * self.sample_rate)) / self.sample_rate
+        return (0.05 + 0.002 * (len(text) % 50)) * np.sin(2 * math.pi * freq * t).astype(np.float32)
+
+
+class Recorder(b.Report):
+    """Keeps every message sent from the test's own thread instead of printing it.
+
+    Other test files leave page servers running in daemon threads, whose fake jobs keep
+    calling b.REPORT: their messages land here too and must not count."""
+
+    def __init__(self):
+        self.logs, self.plans, self.chapters, self.steps, self.loads = [], [], [], [], []
+        self.thread = threading.get_ident()
+
+    def _mine(self):
+        return threading.get_ident() == self.thread
+
+    def log(self, message):
+        if self._mine():
+            self.logs.append(message)
+
+    def progress(self, i, n, minutes, tracker=None):
+        if self._mine():
+            self.steps.append((i, n, minutes, tracker.percent if tracker else None))
+
+    def plan(self, chapters):
+        if self._mine():
+            self.plans.append(chapters)
+
+    def chapter(self, n, finished=False):
+        if self._mine():
+            self.chapters.append((n, finished))
+
+    def loading(self, seconds, tracker, ready=False):
+        if self._mine():
+            self.loads.append((seconds, ready))
+
+
+@pytest.fixture(autouse=True)
+def sandbox(tmp_path, monkeypatch):
+    """Nothing reaches the real home folder, iCloud or the voice models; ffmpeg is the one CI installs."""
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setattr(b, "SPEEDS_FILE", home / "Audiobooks" / ".speeds.json")
+    monkeypatch.setattr(b, "LOAD_FILE", home / "Audiobooks" / ".load_times.json")
+    monkeypatch.setattr(b, "QUEUE_FILE", home / "Audiobooks" / ".queue.json")
+    monkeypatch.setattr(b, "ICLOUD", home / "Library/Mobile Documents/com~apple~CloudDocs")
+    monkeypatch.setattr(b, "_ffmpeg", [FFMPEG])
+    monkeypatch.setattr(b, "_synth_cache", {})
+    report = Recorder()
+    monkeypatch.setattr(b, "REPORT", report)
+    return report
+
+
+SENTENCE = "Le fleuve montait doucement sous le pont de pierre, et personne ne regardait. "
+
+
+def script_of(n=6):
+    chapter = b.Chapter("Chapitre premier", [SENTENCE * (2 + i % 3) for i in range(n)])
+    return b.build_script(chapter, read_title=True, language="fr")
+
+
+def ffmpeg_info(path: Path) -> str:
+    return subprocess.run([FFMPEG, "-hide_banner", "-i", str(path)], capture_output=True, text=True).stderr
+
+
+def m4b_chapters(path: Path) -> list[dict]:
+    """The chapter markers of an audiobook file, as ffmpeg reads them back."""
+    out = subprocess.run([FFMPEG, "-v", "error", "-i", str(path), "-f", "ffmetadata", "-"],
+                         capture_output=True, text=True, check=True).stdout
+    chapters = []
+    for block in out.split("[CHAPTER]")[1:]:
+        fields = {}
+        for line in re.split(r"(?<!\\)\n", block):
+            key, sep, value = line.partition("=")
+            if sep and key in ("TIMEBASE", "START", "END", "title"):
+                fields[key] = value if key != "title" else re.sub(r"\\(.)", r"\1", value, flags=re.S)
+        num, den = fields["TIMEBASE"].split("/")
+        scale = int(num) / int(den)
+        chapters.append({"title": fields.get("title", ""), "start": int(fields["START"]) * scale,
+                         "end": int(fields["END"]) * scale})
+    return chapters
+
+
+@pytest.fixture(scope="session")
+def cover_png(tmp_path_factory):
+    path = tmp_path_factory.mktemp("cover") / "cover.png"
+    subprocess.run([FFMPEG, "-v", "error", "-f", "lavfi", "-i", "color=c=red:s=32x32", "-frames:v", "1", str(path)], check=True)
+    return path.read_bytes()
+
+
+def write_pcm(path: Path, seconds: float, freq=330) -> None:
+    t = np.arange(int(seconds * RATE)) / RATE
+    (0.3 * np.sin(2 * math.pi * freq * t) * 32767).astype("<i2").tofile(path)
+
+
+# --------------------------------------------------------------------------
+# render_chapter: passage by passage, and picking up where it stopped
+# --------------------------------------------------------------------------
+def test_render_writes_every_passage_and_its_pauses(tmp_path):
+    script = script_of()
+    pcm = tmp_path / "ch.pcm"
+    voice = FakeVoice()
+    total, this_run, rate = b.render_chapter(voice, script, pcm)
+    assert voice.said == [text for text, _ in script]
+    assert rate == RATE and total == this_run
+    # the file is exactly the voice plus each pause: nothing lost, nothing doubled
+    expected = sum(len(FakeVoice().say(text)) + int(pause * RATE) for text, pause in script)
+    assert pcm.stat().st_size == 2 * expected
+    assert total == pytest.approx(expected / RATE)
+    state = json.loads(pcm.with_suffix(".json").read_text())
+    assert state["done"] == len(script) and state["bytes"] == pcm.stat().st_size and state["rate"] == RATE
+
+
+@pytest.mark.parametrize("k", [1, 3, 5])
+def test_resume_after_stop_gives_the_same_audio(tmp_path, k, sandbox):
+    script = script_of()
+    whole = tmp_path / "whole.pcm"
+    b.render_chapter(FakeVoice(), script, whole)
+
+    cut = tmp_path / "cut.pcm"
+    with pytest.raises(b.Stopped):                   # the user pauses while passage k+1 is being read
+        b.render_chapter(FakeVoice(stop_at=k + 1), script, cut)
+    state = json.loads(cut.with_suffix(".json").read_text())
+    assert state["done"] == k and cut.stat().st_size == state["bytes"]   # the position of the last finished passage
+
+    second = FakeVoice()
+    tracker = b.Tracker(b.script_chars(script))
+    total, this_run, _ = b.render_chapter(second, script, cut, tracker)
+    assert second.said == [text for text, _ in script[k:]]       # only what was left is read again
+    assert cut.read_bytes() == whole.read_bytes()
+    assert this_run < total
+    assert tracker.done == b.script_chars(script) and tracker.percent == 100
+    assert any(f"continuing at passage {k + 1}" in m for m in sandbox.logs)
+
+
+def test_passage_cut_mid_write_is_dropped(tmp_path):
+    script = script_of()
+    whole = tmp_path / "whole.pcm"
+    b.render_chapter(FakeVoice(), script, whole)
+
+    cut = tmp_path / "cut.pcm"
+    with pytest.raises(b.Stopped):
+        b.render_chapter(FakeVoice(stop_at=4), script, cut)
+    with open(cut, "ab") as f:                        # the Mac went to sleep half way through passage 4
+        f.write(b"\x11\x22" * 777)
+    b.render_chapter(FakeVoice(), script, cut)
+    assert cut.read_bytes() == whole.read_bytes()
+
+
+def test_shorter_audio_than_saved_starts_over(tmp_path):
+    script = script_of()
+    pcm = tmp_path / "ch.pcm"
+    with pytest.raises(b.Stopped):
+        b.render_chapter(FakeVoice(stop_at=4), script, pcm)
+    with open(pcm, "r+b") as f:                       # the audio lost its end: the saved position cannot be trusted
+        f.truncate(100)
+    voice = FakeVoice()
+    b.render_chapter(voice, script, pcm)
+    assert len(voice.said) == len(script)
+
+
+def test_another_voice_starts_the_chapter_again(tmp_path):
+    script = script_of()
+    pcm = tmp_path / "ch.pcm"
+    with pytest.raises(b.Stopped):
+        b.render_chapter(FakeVoice(stop_at=3), script, pcm)
+    other = FakeVoice(key="fake|juergen")
+    b.render_chapter(other, script, pcm)
+    assert len(other.said) == len(script)            # never half one voice, half another
+    fresh = tmp_path / "fresh.pcm"
+    b.render_chapter(FakeVoice(key="fake|juergen"), script, fresh)
+    assert pcm.read_bytes() == fresh.read_bytes()
+
+
+def test_changed_text_starts_the_chapter_again(tmp_path):
+    pcm = tmp_path / "ch.pcm"
+    with pytest.raises(b.Stopped):
+        b.render_chapter(FakeVoice(stop_at=3), script_of(6), pcm)
+    voice = FakeVoice()
+    b.render_chapter(voice, script_of(7), pcm)       # e.g. read again with --plain or another title setting
+    assert len(voice.said) == len(script_of(7))
+
+
+@pytest.mark.parametrize("damage", ["garbage", "missing key", "no state"])
+def test_damaged_state_starts_over(tmp_path, damage):
+    script = script_of()
+    pcm = tmp_path / "ch.pcm"
+    with pytest.raises(b.Stopped):
+        b.render_chapter(FakeVoice(stop_at=3), script, pcm)
+    state = pcm.with_suffix(".json")
+    if damage == "garbage":
+        state.write_text("{not json")
+    elif damage == "missing key":
+        state.write_text(json.dumps({"key": "x"}))
+    else:
+        state.unlink()
+    voice = FakeVoice()
+    b.render_chapter(voice, script, pcm)
+    assert len(voice.said) == len(script)
+    whole = tmp_path / "whole.pcm"
+    b.render_chapter(FakeVoice(), script, whole)
+    assert pcm.read_bytes() == whole.read_bytes()
+
+
+def test_resume_off_reads_everything_again(tmp_path):
+    script = script_of()
+    pcm = tmp_path / "ch.pcm"
+    b.render_chapter(FakeVoice(), script, pcm)
+    size = pcm.stat().st_size
+    voice = FakeVoice()
+    b.render_chapter(voice, script, pcm, resume=False)
+    assert len(voice.said) == len(script) and pcm.stat().st_size == size   # rewritten, not appended
+
+
+def test_finished_chapter_is_not_read_again(tmp_path):
+    script = script_of()
+    pcm = tmp_path / "ch.pcm"
+    first = b.render_chapter(FakeVoice(), script, pcm)
+    voice = FakeVoice()
+    again = b.render_chapter(voice, script, pcm)
+    assert voice.said == [] and again[0] == pytest.approx(first[0]) and again[1] == 0
+
+
+def test_state_is_saved_after_each_passage_and_atomically(tmp_path, monkeypatch):
+    script = script_of()
+    folder = tmp_path / "book"                       # away from the sandbox's home folder
+    folder.mkdir()
+    pcm = folder / "ch.pcm"
+    state = pcm.with_suffix(".json")
+    seen = []
+
+    class Checking(Recorder):
+        def progress(self, i, n, minutes, tracker=None):
+            if not self._mine():
+                return
+            # when a passage is reported, its position is already on disk, whole, with no temp file left over
+            saved = json.loads(state.read_text())
+            seen.append(saved["done"])
+            assert saved["bytes"] == pcm.stat().st_size
+            assert sorted(p.name for p in folder.iterdir()) == ["ch.json", "ch.pcm"]
+    monkeypatch.setattr(b, "REPORT", Checking())
+    b.render_chapter(FakeVoice(), script, pcm)
+    assert seen == list(range(1, len(script) + 1))
+
+
+def test_crash_while_saving_the_position_keeps_the_previous_one(tmp_path, monkeypatch):
+    script = script_of()
+    pcm = tmp_path / "ch.pcm"
+    real = Path.write_text
+    calls = []
+
+    def flaky(self, data, *a, **k):
+        if self.parent == tmp_path:                  # the position (or its temp copy) is the only text written here
+            calls.append(1)
+            if len(calls) == 3:                      # the disk fills up while the third position is written
+                real(self, data[: len(data) // 2], *a, **k)
+                raise OSError("No space left on device")
+        return real(self, data, *a, **k)
+    monkeypatch.setattr(Path, "write_text", flaky)
+    with pytest.raises(OSError):
+        b.render_chapter(FakeVoice(), script, pcm)
+    monkeypatch.setattr(Path, "write_text", real)
+    assert json.loads(pcm.with_suffix(".json").read_text())["done"] == 2
+    voice = FakeVoice()
+    b.render_chapter(voice, script, pcm)
+    assert voice.said == [text for text, _ in script[2:]]
+    whole = tmp_path / "whole.pcm"
+    b.render_chapter(FakeVoice(), script, whole)
+    assert pcm.read_bytes() == whole.read_bytes()
+
+
+def test_passages_are_clipped_not_wrapped(tmp_path):
+    """A voice that overshoots full scale must not wrap around to the other sign (a loud crack)."""
+    class Loud(FakeVoice):
+        def say(self, text):
+            return np.full(800, 3.0, dtype=np.float32)
+    pcm = tmp_path / "ch.pcm"
+    b.render_chapter(Loud(), [("Bonjour.", 0.0)], pcm)
+    samples = np.fromfile(pcm, dtype="<i2")
+    assert samples.min() > 0
+
+
+def test_progress_reports_every_passage_in_minutes(tmp_path, sandbox):
+    script = script_of()
+    pcm = tmp_path / "ch.pcm"
+    total, _, _ = b.render_chapter(FakeVoice(), script, pcm, b.Tracker(b.script_chars(script)))
+    assert [s[0] for s in sandbox.steps] == list(range(1, len(script) + 1))
+    assert all(s[1] == len(script) for s in sandbox.steps)
+    minutes = [s[2] for s in sandbox.steps]
+    assert minutes == sorted(minutes) and minutes[-1] == pytest.approx(total / 60)
+    assert sandbox.steps[-1][3] == 100
+
+
+# --------------------------------------------------------------------------
+# encode: raw audio to the file the user keeps
+# --------------------------------------------------------------------------
+@pytest.mark.parametrize("fmt", ["m4a", "mp3", "wav"])
+def test_encode_each_format(tmp_path, fmt):
+    tmp_path = tmp_path / "out"                      # away from the sandbox's home folder
+    tmp_path.mkdir()
+    pcm = tmp_path / ".tmp-01.pcm"
+    write_pcm(pcm, 2.5)
+    pcm.with_suffix(".json").write_text("{}")
+    target = tmp_path / f"01 - Chapitre.{fmt}"
+    b.encode(pcm, RATE, target, {"title": "Le départ", "album": "Livre", "artist": "", "track": "1"})
+    assert target.exists() and target.stat().st_size > 1000
+    assert b.audio_seconds(target) == pytest.approx(2.5, abs=0.12)
+    assert not pcm.exists() and not pcm.with_suffix(".json").exists()     # the raw audio is gone once the file is whole
+    assert [p.name for p in tmp_path.iterdir()] == [target.name]
+    if fmt != "wav":
+        assert "Le départ" in ffmpeg_info(target)
+
+
+def test_encode_wav_keeps_the_samples(tmp_path):
+    pcm = tmp_path / "a.pcm"
+    write_pcm(pcm, 1.0)
+    raw = np.fromfile(pcm, dtype="<i2")
+    target = tmp_path / "a.wav"
+    b.encode(pcm, RATE, target, {})
+    data, rate = sf.read(str(target), dtype="int16")
+    assert rate == RATE and np.array_equal(data, raw)
+
+
+def test_encode_failure_leaves_no_file_and_keeps_the_raw_audio(tmp_path, monkeypatch):
+    """ffmpeg dies half way: no chapter file may look finished, and the work done is not thrown away."""
+    fake = tmp_path / "ffmpeg"
+    fake.write_text('#!/bin/sh\nfor last; do :; done\necho half > "$last"\nexit 1\n')
+    fake.chmod(0o755)
+    monkeypatch.setattr(b, "_ffmpeg", [str(fake)])
+    pcm = tmp_path / ".tmp-01.pcm"
+    write_pcm(pcm, 1.0)
+    pcm.with_suffix(".json").write_text("{}")
+    target = tmp_path / "01 - Chapitre.m4a"
+    with pytest.raises(subprocess.CalledProcessError):
+        b.encode(pcm, RATE, target, {"title": "x"})
+    assert not target.exists()                       # run_book would otherwise skip it as already done
+    assert pcm.exists() and pcm.with_suffix(".json").exists()
+
+    monkeypatch.setattr(b, "_ffmpeg", [FFMPEG])
+    b.encode(pcm, RATE, target, {"title": "x"})      # the next try finishes the job
+    assert b.audio_seconds(target) == pytest.approx(1.0, abs=0.12)
+
+
+def test_audio_seconds_on_a_file_that_is_not_audio(tmp_path):
+    bad = tmp_path / "bad.m4a"
+    bad.write_bytes(b"not audio at all")
+    with pytest.raises(RuntimeError, match="bad.m4a"):
+        b.audio_seconds(bad)
+
+
+# --------------------------------------------------------------------------
+# build_m4b: one file with chapter markers
+# --------------------------------------------------------------------------
+def chapter_files(folder: Path, lengths, titles=None):
+    files = []
+    for i, seconds in enumerate(lengths, 1):
+        pcm = folder / f".tmp-{i:02d}.pcm"
+        write_pcm(pcm, seconds, freq=220 + 40 * i)
+        target = folder / f"{i:02d}.m4a"
+        b.encode(pcm, RATE, target, {})
+        files.append(((titles or [f"Chapitre {i}"] * len(lengths))[i - 1], target))
+    return files
+
+
+def book_named(title="La Maison du quai", author="Jeanne Exemple"):
+    return b.Book(title, author, "fr", [])
+
+
+def test_m4b_chapter_markers(tmp_path):
+    lengths = [1.0, 2.5, 1.5]
+    files = chapter_files(tmp_path, lengths, ["Un", "Deux", "Trois"])
+    target = tmp_path / "book.m4b"
+    b.build_m4b(files, target, book_named())
+    marks = m4b_chapters(target)
+    assert [m["title"] for m in marks] == ["Un", "Deux", "Trois"]
+    assert marks[0]["start"] == 0
+    for before, after in zip(marks, marks[1:]):      # one after the other, no gap, no overlap
+        assert after["start"] == before["end"]
+    for mark, seconds in zip(marks, lengths):
+        assert mark["end"] - mark["start"] == pytest.approx(seconds, abs=0.12)
+    assert b.audio_seconds(target) == pytest.approx(sum(lengths), abs=0.3)
+    info = ffmpeg_info(target)
+    assert "La Maison du quai" in info and "Jeanne Exemple" in info
+
+
+def test_m4b_titles_with_special_characters(tmp_path):
+    titles = ["A = B ; C # D", "Back\\slash", "Été « déjà » — l'été", "100 % #1"]
+    files = chapter_files(tmp_path, [0.6] * len(titles), titles)
+    target = tmp_path / "book.m4b"
+    b.build_m4b(files, target, book_named("Titre = ; # spécial", "O'Brien"))
+    assert [m["title"] for m in m4b_chapters(target)] == titles
+    assert "Titre = ; # spécial" in ffmpeg_info(target)
+
+
+def test_m4b_from_a_folder_with_a_quote_in_its_name(tmp_path):
+    folder = tmp_path / "L'Étranger"
+    folder.mkdir()
+    files = chapter_files(folder, [0.7, 0.7])
+    target = folder / "L'Étranger.m4b"
+    b.build_m4b(files, target, book_named("L'Étranger"))
+    assert len(m4b_chapters(target)) == 2
+
+
+def test_m4b_with_cover(tmp_path, cover_png):
+    files = chapter_files(tmp_path, [0.8, 0.8])
+    cover = tmp_path / "cover.png"
+    cover.write_bytes(cover_png)
+    target = tmp_path / "book.m4b"
+    b.build_m4b(files, target, book_named(), cover)
+    info = ffmpeg_info(target)
+    assert "attached pic" in info
+    assert len(m4b_chapters(target)) == 2
+
+
+def test_m4b_with_broken_cover_is_still_made(tmp_path):
+    files = chapter_files(tmp_path, [0.8, 0.8])
+    cover = tmp_path / "cover.jpg"
+    cover.write_bytes(b"\xff\xd8 this is not a picture")
+    target = tmp_path / "book.m4b"
+    b.build_m4b(files, target, book_named(), cover)
+    assert "attached pic" not in ffmpeg_info(target)
+    assert [m["title"] for m in m4b_chapters(target)] == ["Chapitre 1", "Chapitre 2"]
+    assert b.audio_seconds(target) == pytest.approx(1.6, abs=0.3)
+
+
+# --------------------------------------------------------------------------
+# run_book: a whole book, with a fake voice
+# --------------------------------------------------------------------------
+def make_epub(path: Path, titles, cover: bytes = b"", title="Le Livre", author="Auteur"):
+    text = "<p>" + SENTENCE * 8 + "</p>"
+    items = "".join(f'<item id="c{i}" href="c{i}.xhtml" media-type="application/xhtml+xml"/>' for i in range(len(titles)))
+    if cover:
+        items += '<item id="cover" href="cover.png" media-type="image/png" properties="cover-image"/>'
+    with zipfile.ZipFile(path, "w") as z:
+        z.writestr("mimetype", "application/epub+zip")
+        z.writestr("META-INF/container.xml", '<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">'
+                   '<rootfiles><rootfile full-path="book.opf" media-type="application/oebps-package+xml"/></rootfiles></container>')
+        z.writestr("book.opf", '<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0">'
+                   f'<metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>{title}</dc:title><dc:creator>{author}</dc:creator>'
+                   f'<dc:language>fr</dc:language></metadata><manifest>{items}</manifest><spine>'
+                   + "".join(f'<itemref idref="c{i}"/>' for i in range(len(titles))) + '</spine></package>')
+        for i, t in enumerate(titles):
+            z.writestr(f"c{i}.xhtml", f"<html><body><h1>{t}</h1>{text}{text}</body></html>")
+        if cover:
+            z.writestr("cover.png", cover)
+    return b.open_book(path, 500)
+
+
+def make_args(**over):
+    args = argparse.Namespace(model="pocket", voice=None, speed=1.0, lang_code=None, format="m4a", no_m4b=False,
+                              iphone=False, no_titles=False, plain=False)
+    for k, v in over.items():
+        setattr(args, k, v)
+    return args
+
+
+@pytest.fixture
+def voices(monkeypatch):
+    """Every voice run_book asks for, in order."""
+    made = []
+
+    def fake_make_synth(args, language):
+        voice = FakeVoice(key=f"fake|{args.voice}|{language}", stop_at=fake_make_synth.stop_at)
+        fake_make_synth.stop_at = None
+        made.append((voice, language))
+        return voice
+    fake_make_synth.stop_at = None
+    monkeypatch.setattr(b, "make_synth", fake_make_synth)
+    fake_make_synth.made = made
+    return fake_make_synth
+
+
+TITLES = ["Le départ", "La lettre", "Le fleuve"]
+
+
+def test_whole_book_to_m4b(tmp_path, voices, sandbox, cover_png):
+    book = make_epub(tmp_path / "book.epub", TITLES, cover_png)
+    out = tmp_path / "out"
+    b.run_book(book, [1, 2, 3], "fr", make_args(), out)
+    names = sorted(p.name for p in out.iterdir() if p.suffix in (".m4a", ".m4b"))   # a cover image may sit beside them
+    assert names == ["01 - Le départ.m4a", "02 - La lettre.m4a", "03 - Le fleuve.m4a", "Le Livre.m4b"]
+    assert not list(out.glob(".tmp-*"))              # no raw audio or position left behind
+    assert [m["title"] for m in m4b_chapters(out / "Le Livre.m4b")] == TITLES
+    assert "attached pic" in ffmpeg_info(out / "Le Livre.m4b")
+    assert len(voices.made) == 1 and voices.made[0][1] == "fr"       # one voice for the whole book
+    # the chapter titles are read aloud first
+    said = voices.made[0][0].said
+    assert said[0].startswith("Le départ")
+    # the page is told the plan, then each chapter as it starts and ends
+    assert len(sandbox.plans) == 1
+    assert [(c["n"], c["title"], c["chars"], c["done"]) for c in sandbox.plans[0]] == \
+        [(n, t, book.chapters[n - 1].chars, False) for n, t in enumerate(TITLES, 1)]
+    assert sandbox.chapters == [(1, False), (1, True), (2, False), (2, True), (3, False), (3, True)]
+    assert sandbox.steps[-1][3] == 100
+    assert any("Audiobook written" in m and "3 of 3" in m for m in sandbox.logs)
+
+
+def test_chapter_files_carry_their_tags(tmp_path, voices):
+    book = make_epub(tmp_path / "book.epub", TITLES, author="Jeanne Exemple")
+    out = tmp_path / "out"
+    b.run_book(book, [2], "fr", make_args(no_m4b=True), out)
+    info = ffmpeg_info(out / "02 - La lettre.m4a")
+    assert "La lettre" in info and "Le Livre" in info and "Jeanne Exemple" in info
+    assert not list(out.glob("*.m4b"))
+
+
+def test_chapters_already_done_are_skipped(tmp_path, voices, sandbox, monkeypatch):
+    book = make_epub(tmp_path / "book.epub", TITLES)
+    out = tmp_path / "out"
+    b.run_book(book, [1, 3], "fr", make_args(), out)
+    assert [m["title"] for m in m4b_chapters(out / "Le Livre.m4b")] == ["Le départ", "Le fleuve"]
+    first = (out / "01 - Le départ.m4a").stat().st_mtime_ns
+
+    sandbox.plans.clear()
+    b.run_book(book, [1, 2, 3], "fr", make_args(), out)
+    assert (out / "01 - Le départ.m4a").stat().st_mtime_ns == first       # not read again
+    assert [c["done"] for c in sandbox.plans[0]] == [True, False, True]
+    assert any("already done, skipping" in m and "Le départ" in m for m in sandbox.logs)
+    second_voice = voices.made[1][0]
+    assert second_voice.said[0].startswith("La lettre")
+    # the audiobook now holds the three chapters, in the book's order
+    assert [m["title"] for m in m4b_chapters(out / "Le Livre.m4b")] == TITLES
+
+
+def test_nothing_left_to_read_loads_no_voice(tmp_path, voices, sandbox):
+    book = make_epub(tmp_path / "book.epub", TITLES)
+    out = tmp_path / "out"
+    b.run_book(book, [1, 2], "fr", make_args(), out)
+    m4b = out / "Le Livre.m4b"
+    m4b.unlink()
+    sandbox.loads.clear()
+    b.run_book(book, [1, 2], "fr", make_args(), out)
+    assert len(voices.made) == 1                     # the model is not even loaded
+    assert sandbox.loads == []
+    assert m4b.exists() and len(m4b_chapters(m4b)) == 2
+
+
+def test_stopped_book_resumes_to_the_same_files(tmp_path, voices):
+    book = make_epub(tmp_path / "book.epub", TITLES)
+    whole = tmp_path / "whole"
+    b.run_book(book, [1, 2, 3], "fr", make_args(format="wav"), whole)
+
+    out = tmp_path / "out"
+    passages_1 = len(b.build_script(book.chapters[0], True, "fr"))
+    voices.stop_at = passages_1 + 2                  # stopped during the second passage of chapter 2
+    with pytest.raises(b.Stopped):
+        b.run_book(book, [1, 2, 3], "fr", make_args(format="wav"), out)
+    assert (out / "01 - Le départ.wav").exists() and not (out / "02 - La lettre.wav").exists()
+    assert (out / ".tmp-02.pcm").exists() and json.loads((out / ".tmp-02.json").read_text())["done"] == 1
+
+    b.run_book(book, [1, 2, 3], "fr", make_args(format="wav"), out)
+    resumed = voices.made[-1][0].said
+    assert resumed[0] == b.build_script(book.chapters[1], True, "fr")[1][0]     # passage 2 of chapter 2, not the title
+    for name in ("01 - Le départ.wav", "02 - La lettre.wav", "03 - Le fleuve.wav"):
+        assert (out / name).read_bytes() == (whole / name).read_bytes()
+    assert not list(out.glob(".tmp-*"))
+
+
+def test_iphone_copy_goes_to_icloud(tmp_path, voices, sandbox):
+    b.ICLOUD.mkdir(parents=True)
+    book = make_epub(tmp_path / "book.epub", TITLES[:2])
+    out = tmp_path / "out"
+    b.run_book(book, [1, 2], "fr", make_args(iphone=True), out)
+    copy = b.ICLOUD / "Audiobooks" / "Le Livre.m4b"
+    assert copy.read_bytes() == (out / "Le Livre.m4b").read_bytes()
+    assert any("Copied to iCloud Drive" in m for m in sandbox.logs)
+    b.run_book(book, [1, 2], "fr", make_args(iphone=True), out)      # a second time: the folder is already there
+    assert copy.exists()
+
+
+def test_iphone_without_icloud_says_so(tmp_path, voices, sandbox):
+    book = make_epub(tmp_path / "book.epub", TITLES[:1])
+    out = tmp_path / "out"
+    b.run_book(book, [1], "fr", make_args(iphone=True), out)
+    assert not b.ICLOUD.exists()
+    assert any("iCloud Drive is not enabled" in m for m in sandbox.logs)
+    assert (out / "Le Livre.m4b").exists()
+
+
+@pytest.mark.parametrize("fmt", ["mp3", "wav"])
+def test_other_formats_make_no_m4b(tmp_path, voices, sandbox, fmt):
+    book = make_epub(tmp_path / "book.epub", TITLES[:2])
+    out = tmp_path / "out"
+    b.run_book(book, [1, 2], "fr", make_args(format=fmt, iphone=True), out)
+    assert sorted(p.name for p in out.iterdir()) == [f"01 - Le départ.{fmt}", f"02 - La lettre.{fmt}"]
+    assert any("needs the m4a format" in m for m in sandbox.logs)
+    for p in out.iterdir():
+        assert b.audio_seconds(p) > 1
+
+
+def test_without_ffmpeg_writes_wav(tmp_path, voices, sandbox, monkeypatch):
+    monkeypatch.setattr(b, "_ffmpeg", [None])
+    book = make_epub(tmp_path / "book.epub", TITLES[:1])
+    out = tmp_path / "out"
+    b.run_book(book, [1], "fr", make_args(), out)
+    assert [p.name for p in out.iterdir()] == ["01 - Le départ.wav"]
+    assert any("ffmpeg not found" in m for m in sandbox.logs)
+    data, rate = sf.read(str(out / "01 - Le départ.wav"))
+    assert rate == RATE and len(data) > RATE
+
+
+def test_titles_not_read_when_asked(tmp_path, voices):
+    book = make_epub(tmp_path / "book.epub", TITLES[:1])
+    b.run_book(book, [1], "fr", make_args(no_titles=True, no_m4b=True), tmp_path / "out")
+    assert not voices.made[0][0].said[0].startswith("Le départ")
+    assert voices.made[0][0].said[0].startswith("Le fleuve montait")
+
+
+def test_titles_unsafe_for_file_names(tmp_path, voices):
+    book = make_epub(tmp_path / "book.epub", ["Partie 1/2 : « Où ? »", "Fin*"], title="Livre: 1/2")
+    out = tmp_path / "out"
+    b.run_book(book, [1, 2], "fr", make_args(), out)
+    assert sorted(p.name for p in out.iterdir()) == ["01 - Partie 1 2 « Où ».m4a", "02 - Fin.m4a", "Livre 1 2.m4b"]
+    m4b = out / "Livre 1 2.m4b"
+    assert [m["title"] for m in m4b_chapters(m4b)] == ["Partie 1/2 : « Où ? »", "Fin*"]   # the real titles in the player
+
+
+def test_pdf_book_end_to_end(tmp_path, voices, sandbox):
+    path = tmp_path / "book.pdf"
+    pdf_fixtures.make(str(path), outline=True, chapters=2)
+    book = b.open_book(path, 500)
+    out = tmp_path / "out"
+    b.run_book(book, [1, 2], book.language, make_args(), out)
+    m4b = out / f"{b.safe_name(book.title)}.m4b"
+    assert [m["title"] for m in m4b_chapters(m4b)] == [c.title for c in book.chapters]
+    assert voices.made[0][1] == "fr"
+    assert book.cover                                # the first page of the PDF is its cover
+    assert "attached pic" in ffmpeg_info(m4b)
+
+
+def test_run_book_remembers_the_load_time_in_the_sandbox(tmp_path, voices):
+    book = make_epub(tmp_path / "book.epub", TITLES[:1])
+    b.run_book(book, [1], "fr", make_args(no_m4b=True), tmp_path / "out")
+    assert "pocket" in json.loads(b.LOAD_FILE.read_text())
+    assert not b.SPEEDS_FILE.exists()                # a few seconds of audio say nothing about this Mac's speed

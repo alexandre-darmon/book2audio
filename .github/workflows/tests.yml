@@ -6,16 +6,26 @@ on:
 
 jobs:
   tests:
+    # Linux, for the oldest and the newest Python the app supports. The Mac is tested in mac.yml.
+    # The voice models only install on Apple Silicon with a model download: the tests use a fake voice.
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.10", "3.12"]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with:
-          python-version: "3.12"
+          python-version: ${{ matrix.python }}
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "22"
       - name: Install
-        # the voice models only install on Apple Silicon: the tests cover reading the books
-        run: pip install "pypdfium2>=5" mobi beautifulsoup4 imageio-ffmpeg soundfile numpy pytest reportlab
+        run: pip install "pypdfium2>=5" mobi beautifulsoup4 imageio-ffmpeg soundfile numpy pytest reportlab playwright
+      - name: Install the browser for the page tests
+        run: python -m playwright install --with-deps chromium
       - name: Compile
         run: python -m py_compile book2audio.py
       - name: Test
-        run: python -m pytest -q tests
+        run: python -m pytest -q -rs tests

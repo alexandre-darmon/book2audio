@@ -40,6 +40,7 @@ import webbrowser
 import xml.etree.ElementTree as ET
 import zipfile
 from contextlib import contextmanager
+from html import unescape
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -116,6 +117,88 @@ def _clean(text: str) -> str:
     return re.sub(r"\s+", " ", text).strip()
 
 
+# A page number of the printed book on a line of its own: "12", "[12]", "- 12 -", "p. 12". Not "12.": that numbers a list.
+_PAGE_NUMBER = re.compile(r"[\[(\-–—\s]*(?:p(?:age|g)?\.?\s*)?(\d{1,4})[\])\-–—\s]*", re.I)
+# The same inside a marked element, where it may be roman, as front matter pages are: "[Pg vii]".
+_PAGE_MARK = re.compile(r"[\[(\-–—\s]*(?:p(?:age|g)?\.?\s*)?(?:\d{1,4}|[ivxlcdm]{1,7})[\])\-–—.\s]*", re.I)
+
+
+def _is_page_marker(tag) -> bool:
+    """<span epub:type="pagebreak" title="12">12</span>, <span class="pagenum">[12]</span>, <a id="page_12">12</a>...
+    A heading is never one, nor a class that only asks for a new page ("page-break")."""
+    if tag.name in ("h1", "h2", "h3", "h4", "h5", "h6"):
+        return False
+    kind = f"{tag.get('epub:type') or ''} {tag.get('role') or ''}".lower()
+    names = [*(tag.get("class") or []), tag.get("id") or ""]
+    if "pagebreak" not in kind and not any(re.search(r"page.?(?:num|number|no\b|marker)|^(?:page|pg)[_-]?[\divxlcdm]+$", n, re.I) for n in names):
+        return False
+    if "pagebreak" not in kind and tag.name not in ("span", "a") and not any(re.search(r"page.?(?:num|number|no\b|marker)", n, re.I) for n in names):
+        return False                                 # <p id="page_12">II</p>: the page starts on a real line
+    text = tag.get_text().strip()                    # a block holding the whole page is not a marker: only its number is
+    return not text or bool(_PAGE_MARK.fullmatch(text))
+
+
+def _drop_page_numbers(chapters: list["Chapter"]) -> None:
+    """Page numbers left as paragraphs of their own, as converted books often have them.
+
+    They are told apart from the author's own numbers (sections, years, numbered poems)
+    by two things: they run up one page at a time, a page of text apart, and the page
+    often ends in the middle of a sentence, which the author's numbers never do."""
+    found = []                                       # (chapter, paragraph, value, characters read before it, cuts a sentence)
+    read = 0
+    for ci, c in enumerate(chapters):
+        for pi, p in enumerate(c.paragraphs):
+            if m := _PAGE_NUMBER.fullmatch(p):
+                before = c.paragraphs[pi - 1] if pi else ""
+                after = c.paragraphs[pi + 1] if pi + 1 < len(c.paragraphs) else ""
+                # the sentence goes on after the number: "il marchait" 12 "le long du fleuve", "trans-" 12 "port"
+                # (a poem without punctuation ends a line without a stop too, but the next one starts with a capital)
+                cut = bool(before) and (after[:1].islower() or bool(re.search(r"[,\-–]\s*$", before)))
+                found.append((ci, pi, int(m.group(1)), read, cut))
+            read += len(p)
+    drop: set[tuple[int, int]] = set()
+    join: set[tuple[int, int]] = set()               # a number between two halves of one sentence
+    for _ in range(100):                             # chain after chain: a book may start its pages again, or skip some
+        best: dict[int, tuple[int, int]] = {}        # value -> (length of the chain ending there, its index in found)
+        links: list[int] = []
+        for i, (_, _, v, _, _) in enumerate(found):  # each number 1 to 6 more than the one before (plates, blank pages)
+            before = max((best[v - d] for d in range(1, 7) if v - d in best), default=(0, -1))
+            links.append(before[1])
+            if before[0] + 1 >= best.get(v, (0, -1))[0]:
+                best[v] = (before[0] + 1, i)
+        length, i = max(best.values(), default=(0, -1))
+        if length < 3:
+            break
+        chain = []
+        while i >= 0:
+            chain.append(found[i])
+            i = links[i]
+        chain.reverse()
+        per_page = sorted((b[3] - a[3]) / (b[2] - a[2]) for a, b in zip(chain, chain[1:]))
+        if 300 <= per_page[len(per_page) // 2] <= 6000 and sum(c[4] for c in chain) >= 0.3 * len(chain):
+            drop |= {(ci, pi) for ci, pi, *_ in chain}
+            join |= {(ci, pi) for ci, pi, _, _, cut in chain if cut}
+        taken = {id(c) for c in chain}
+        found = [f for f in found if id(f) not in taken]
+    for ci, c in enumerate(chapters):
+        kept: list[str] = []
+        glue = False
+        for pi, p in enumerate(c.paragraphs):
+            if (ci, pi) in drop:
+                glue = (ci, pi) in join and bool(kept)
+                continue
+            if glue:
+                word = re.match(r"[^\W\d_]+", p)
+                if re.search(r"[^\W\d_]-$", kept[-1]) and word and p[:1].islower():   # "trans-" "port", but "dit-" "elle"
+                    kept[-1] = kept[-1] + p if word.group().lower() in KEEP_HYPHEN else kept[-1][:-1] + p
+                else:
+                    kept[-1] = kept[-1] + " " + p
+            else:
+                kept.append(p)
+            glue = False
+        c.paragraphs = kept
+
+
 def _html_to_paragraphs(html: bytes) -> tuple[str | None, list[str]]:
     """Return (first heading, paragraphs) of one XHTML document."""
     from bs4 import BeautifulSoup
@@ -124,6 +207,8 @@ def _html_to_paragraphs(html: bytes) -> tuple[str | None, list[str]]:
     body = soup.body or soup
     # Things nobody wants read aloud: code, footnote markers, menus, tables.
     for tag in body.find_all(["script", "style", "nav", "table", "svg", "head"]):
+        tag.decompose()
+    for tag in body.find_all(_is_page_marker):        # the printed book's page numbers
         tag.decompose()
     for tag in body.find_all("sup"):
         mark = tag.get_text().strip()
@@ -204,7 +289,7 @@ def read_epub(path: Path, min_chars: int = 500) -> Book:
         named = opf.find(".//{*}metadata/{*}meta[@name='cover']")
         images = [i for i in manifest if i.get("media-type", "") in ("image/jpeg", "image/png")]
         pick = next((i for i in images if "cover-image" in (i.get("properties") or "").split()), None) \
-            or (by_id.get(named.get("content")) if named is not None else None) \
+            or next((i for i in images if named is not None and i.get("id") == named.get("content")), None) \
             or next((i for i in images if "cover" in (i.get("id", "") + i.get("href", "")).lower()), None)
         if pick and pick.get("media-type") in ("image/jpeg", "image/png"):
             try:
@@ -239,6 +324,7 @@ def read_epub(path: Path, min_chars: int = 500) -> Book:
                 paragraphs = paragraphs[1:]   # the title is announced separately
             chapters.append(Chapter(title, paragraphs))
 
+    _drop_page_numbers(chapters)
     chapters = [c for c in chapters if c.chars >= min_chars]
     return Book(meta("title", path.stem), meta("creator", ""), meta("language", "en").lower(), chapters, cover, cover_ext)
 
@@ -258,7 +344,7 @@ def html_to_epub(html: Path, out: Path, fallback_title: str) -> None:
 
     def field(name: str, default: str = "") -> str:
         found = re.search(rf"<dc:{name}[^>]*>(.*?)</dc:{name}>", meta, re.S | re.I)
-        return re.sub(r"\s+", " ", found.group(1)).strip() if found else default
+        return unescape(re.sub(r"\s+", " ", found.group(1)).strip()) if found else default   # it is XML: "&amp;" is "&"
 
     def position(anchor: str) -> int:
         """Where the block holding this anchor starts, or -1."""
@@ -334,6 +420,7 @@ def kindle_to_epub(path: Path, out: Path) -> None:
     except ImportError:
         sys.exit(f"{path.suffix} files need Calibre to be converted first.\nInstall it with:  brew install --cask calibre")
     folder = ""
+    before = set(Path(tempfile.gettempdir()).glob("mobiex*"))     # on failure the unpacker does not say where it worked
     try:
         folder, found = mobi.extract(str(path))
         found = Path(found)
@@ -352,12 +439,17 @@ def kindle_to_epub(path: Path, out: Path) -> None:
     finally:
         if folder:
             shutil.rmtree(folder, ignore_errors=True)
+        else:
+            for left in set(Path(tempfile.gettempdir()).glob("mobiex*")) - before:
+                shutil.rmtree(left, ignore_errors=True)
 
 
 def to_epub(path: Path, workdir: Path) -> Path:
     """EPUB is used as is. Kindle formats are converted: with Calibre when it is installed, without it otherwise."""
     if path.suffix.lower() == ".epub":
         return path
+    if path.suffix.lower() not in (".azw3", ".azw", ".mobi", ".prc"):
+        sys.exit(f"{path.name} is not a book this app can read: use an EPUB, AZW3, MOBI or PDF file.")
     out = workdir / (path.stem + ".epub")
     tool = shutil.which("ebook-convert") or "/Applications/calibre.app/Contents/MacOS/ebook-convert"
     if not Path(tool).exists() or os.environ.get("BOOK2AUDIO_NO_CALIBRE"):
@@ -474,9 +566,19 @@ def _pdf_render_cover(page) -> bytes:
     return result.stdout if result.returncode == 0 else b""
 
 
+_PDFIUM = threading.Lock()
+
+
 def read_pdf(path: Path, min_chars: int = 500) -> Book:
     """A PDF book: drop running heads, page numbers and footnotes, glue lines back into paragraphs,
     and find the chapters in the PDF's bookmarks, or in its headings when it has none."""
+    # The PDF library crashes the whole app if two threads use it at once, and the page
+    # can open a dropped PDF while the queue opens the next one.
+    with _PDFIUM:
+        return _read_pdf(path, min_chars)
+
+
+def _read_pdf(path: Path, min_chars: int) -> Book:
     try:
         import pypdfium2 as pdfium
         import pypdfium2.raw as raw
@@ -697,6 +799,7 @@ def read_pdf(path: Path, min_chars: int = 500) -> Book:
             cover = b""
     pdf.close()
     language = guess_language(" ".join(text for _, _, text, _ in blocks))
+    _drop_page_numbers(chapters)                     # one the running heads missed: printed inside the text, or on few pages
     chapters = [c for c in chapters if c.chars >= min_chars]
     return Book(title, author, language, chapters, cover, ".jpg" if cover else "")
 
@@ -759,7 +862,7 @@ def roman(text: str) -> int | None:
 
 
 _FR_WORDS = [(r"\bMM\.", "Messieurs"), (r"\bMmes\b\.?", "Mesdames"), (r"\bMme\b\.?", "Madame"), (r"\bMlles\b\.?", "Mesdemoiselles"),
-             (r"\bMlle\b\.?", "Mademoiselle"), (r"\bM\.(?=\s+[A-ZÀ-Ý])", "Monsieur"), (r"\bDr\b\.?(?=\s+[A-ZÀ-Ý])", "Docteur"),
+             (r"\bMlle\b\.?", "Mademoiselle"), (r"\bM\.(?=\s+(?:[A-ZÀ-Ý]|(?:de|du|des|le|la|les|van|von)\b|[dl]['’]))", "Monsieur"), (r"\bDr\b\.?(?=\s+[A-ZÀ-Ý])", "Docteur"),
              (r"\bPr\b\.?(?=\s+[A-ZÀ-Ý])", "Professeur"), (r"\bMgr\b\.?", "Monseigneur"), (r"\bSte\b\.?(?=[\s-]+[A-ZÀ-Ý])", "Sainte"),
              (r"\bSt\b\.?(?=[\s-]+[A-ZÀ-Ý])", "Saint"), (r"\b[Nn]°\s*", "numéro "), (r"\bcf\.", "voir"), (r"\bp\.\s*(?=\d)", "page "),
              (r"\bav\. J\.-C\.", "avant Jésus-Christ"), (r"\bapr\. J\.-C\.", "après Jésus-Christ"), (r"\bc\.-à-d\.", "c'est-à-dire")]
@@ -1099,6 +1202,49 @@ def script_chars(script: list[tuple[str, float]]) -> int:
     return sum(len(text) for text, _ in script)
 
 
+LEVEL_RMS = 0.1                 # -20 dBFS while speaking: the usual level of an audiobook
+LEVEL_MAX_GAIN = 4.0            # at most 12 dB up or down: a whisper stays a whisper
+
+
+def level(audio, rate: int):
+    """Bring one passage to the same loudness as the others.
+
+    The voice model makes each passage on its own, and some come out quieter than
+    the rest. Only the moments with speech are measured, so a long silence does
+    not count as quiet, and a click or a pop is not taken for the voice."""
+    import numpy as np
+
+    if not len(audio) or not rate:
+        return audio
+    frame = max(1, rate // 50)                       # 20 ms
+    n = len(audio) // frame
+    if not n:
+        return audio
+    energy = np.sqrt(np.mean(audio[: n * frame].astype(np.float64).reshape(n, frame) ** 2, axis=1))
+    # speech: within 20 dB of the voice at its loudest, so pauses, breaths and a noise floor are left out
+    speaking = energy > max(1e-4, 0.1 * float(np.percentile(energy, 90)))
+    if not speaking.any():
+        return audio
+    # a pop: a short run, at most 200 ms, more than 12 dB above the typical moment of speech. A raised
+    # voice lasts longer than that and is kept.
+    loud = speaking & (energy > 4 * float(np.median(energy[speaking])))
+    edges = np.flatnonzero(np.diff(np.r_[0, loud.astype(np.int8), 0]))
+    runs = list(zip(edges[::2], edges[1::2]))
+    if loud.sum() <= 0.05 * speaking.sum() and all(stop - start <= 10 for start, stop in runs):   # rare and brief
+        speaking &= ~loud
+    rms = float(np.sqrt(np.mean(energy[speaking] ** 2))) if speaking.any() else 0.0
+    if rms < 1e-4:
+        return audio
+    gain = min(LEVEL_MAX_GAIN, max(1 / LEVEL_MAX_GAIN, LEVEL_RMS / rms))
+    frames = np.abs(audio[: n * frame].reshape(n, frame)[speaking])
+    gain = min(gain, 0.8 / max(float(np.percentile(frames, 99.9)), 1e-9))   # the voice itself stays clear of full scale
+    out = audio.astype(np.float32) * gain
+    over = np.abs(out) > 0.8
+    if over.any():                                   # a pop is rounded off below full scale, not clipped
+        out[over] = np.sign(out[over]) * (0.8 + 0.17 * np.tanh((np.abs(out[over]) - 0.8) / 0.17))
+    return out.astype(np.float32)
+
+
 def render_chapter(synth, script: list[tuple[str, float]], pcm: Path, tracker: Tracker | None = None, resume: bool = True):
     """Read one chapter into a raw audio file, passage by passage.
 
@@ -1110,11 +1256,13 @@ def render_chapter(synth, script: list[tuple[str, float]], pcm: Path, tracker: T
     state_file = pcm.with_suffix(".json")
     key = f"{getattr(synth, 'key', '')}|{len(script)}|{script_chars(script)}"
     start, size, rate = 0, 0, 0
+    levelled = True
     if resume and pcm.exists() and state_file.exists():
         try:
             saved = json.loads(state_file.read_text())
             if saved["key"] == key and pcm.stat().st_size >= saved["bytes"]:   # same text, same voice
                 start, size, rate = saved["done"], saved["bytes"], saved["rate"]
+                levelled = saved.get("levelled", False)     # begun before passages were levelled: go on the same way
         except (ValueError, KeyError, OSError):
             pass
     if start:
@@ -1130,13 +1278,15 @@ def render_chapter(synth, script: list[tuple[str, float]], pcm: Path, tracker: T
                 tracker.start_clock()
             audio = synth.say(text)
             rate = synth.sample_rate
+            if levelled:
+                audio = level(audio, rate)
             data = np.concatenate([np.clip(audio, -1.0, 1.0), np.zeros(int(pause * rate), dtype=np.float32)])
             out.write((data * 32767).astype("<i2").tobytes())
             out.flush()
             size += 2 * len(data)
             new_samples += len(data)
             tmp = state_file.with_suffix(".json.tmp")
-            tmp.write_text(json.dumps({"key": key, "done": i, "bytes": size, "rate": rate}))
+            tmp.write_text(json.dumps({"key": key, "done": i, "bytes": size, "rate": rate, "levelled": levelled}))
             tmp.replace(state_file)
             if tracker:
                 tracker.add(len(text))
@@ -1251,7 +1401,7 @@ def parse_selection(spec: str | None, total: int) -> list[int]:
 
 
 def safe_name(text: str) -> str:
-    return re.sub(r"\s+", " ", re.sub(r'[\\/:*?"<>|\x00-\x1f]', " ", text)).strip()[:80] or "untitled"
+    return re.sub(r"\s+", " ", re.sub(r'[\\/:*?"<>|\x00-\x1f]', " ", text)).strip()[:80].strip() or "untitled"
 
 
 def pick_format(wanted: str) -> str:
@@ -2120,7 +2270,10 @@ def main(argv: list[str] | None = None) -> int:
         sys.exit(f"File not found: {args.book}")
     book = open_book(args.book, args.min_chars)
 
-    selection = parse_selection(args.chapters, len(book.chapters))
+    try:
+        selection = parse_selection(args.chapters, len(book.chapters))
+    except ValueError:
+        sys.exit(f'--chapters "{args.chapters}" is not a list of chapters: write numbers and ranges, e.g. "1-3,7".')
     language = (args.lang or book.language or "en").lower()
     total_chars = sum(book.chapters[n - 1].chars for n in selection)
     print(f"{book.title}" + (f", {book.author}" if book.author else "") + f"  [{language}]")
@@ -2130,6 +2283,8 @@ def main(argv: list[str] | None = None) -> int:
     print(f"Selected: {len(selection)} chapters, about {total_chars / 900 / 60:.1f} hours of audio.")
     if args.list:
         return 0
+    if not selection:
+        sys.exit(f"No chapter matches --chapters {args.chapters}: this book has chapters 1 to {len(book.chapters)}.")
     out_dir = args.out or default_out(book)
     if args.compare:
         run_compare(sample_of(book, selection[0]), language, args, out_dir, [args.model] if args.model else None)
@@ -2502,7 +2657,10 @@ const WORDS = { ...MODELS_FR,
   "This book is being read right now.":"Ce livre est en cours de lecture.",
   "This model reads with a voice you give it: record or choose one first.":"Ce modèle lit avec une voix que vous lui donnez : enregistrez-en ou choisissez-en une d'abord." };
 Object.keys(LANGS).forEach(k => { WORDS[k] = LANGS[k][0].toUpperCase() + LANGS[k].slice(1); });
-Object.assign(WORDS, { Woman:"Femme", Man:"Homme" });
+Object.assign(WORDS, { Woman:"Femme", Man:"Homme", Casual:"Décontracté", Cheerful:"Enjoué", Default:"Par défaut", Neutral:"Neutre",
+  "Reading...":"Lecture...", "This book is no longer open. Drop it again.":"Ce livre n'est plus ouvert. Déposez-le à nouveau.",
+  "The queue has just changed. Try again.":"La file vient de changer. Réessayez.",
+  "No readable text found in this book (DRM-protected, or made of scanned images?).":"Aucun texte lisible dans ce livre (protégé par DRM, ou fait d'images scannées ?)." });
 const num = s => String(s).replace(".", ",");
 const RULES = [
   [/^(.+?), (recommended|too big for this Mac|tight on this Mac|no (\w+) voice)$/, (m, label, tail, lang) => !MODELS_FR[label] ? m :
@@ -2527,6 +2685,19 @@ const RULES = [
   [/^(\d+) books? waiting$/, (m, n) => `${n} livre${n === "1" ? "" : "s"} en attente`],
   [/^Book (\d+) of (\d+)$/, (m, a, b) => `Livre ${a} sur ${b}`],
   [/^Failed: (.*)$/s, (m, why) => `Échec : ${french(why)}`],
+  [/^Comparing models: (.+)$/, (m, model) => `Comparaison des modèles : ${french(model)}`],
+  // why a dropped book cannot be read: "scan.pdf: scan.pdf has no text..."
+  [/^(.+) holds pages as images or a PDF, not text that can be read aloud\.$/, (m, f) => `${f} contient des pages en images ou un PDF, pas un texte à lire à voix haute.`],
+  [/^(.+) is DRM-protected and cannot be read\.$/, (m, f) => `${f} est protégé par DRM et ne peut pas être lu.`],
+  [/^(.+) could not be opened \((.*)\)\. Converting it to EPUB with Calibre may work\.$/s, (m, f, e) => `${f} n'a pas pu être ouvert (${e}). Le convertir en EPUB avec Calibre peut marcher.`],
+  [/^(.+) is not a book this app can read: use an EPUB, AZW3, MOBI or PDF file\.$/, (m, f) => `${f} n'est pas un livre que l'app sait lire : utilisez un fichier EPUB, AZW3, MOBI ou PDF.`],
+  [/^(.+) is password-protected and cannot be read\.$/, (m, f) => `${f} est protégé par un mot de passe et ne peut pas être lu.`],
+  [/^(.+) is not a readable PDF file \((.*)\)\.$/s, (m, f, e) => `${f} n'est pas un fichier PDF lisible (${e}).`],
+  [/^(.+) has no text to read aloud: its pages are scanned images\. Run it through OCR first\.$/, (m, f) => `${f} n'a pas de texte à lire : ses pages sont des images scannées. Passez-le d'abord dans un logiciel de reconnaissance de texte (OCR).`],
+  [/^(.+) is not a readable EPUB file\.$/, (m, f) => `${f} n'est pas un fichier EPUB lisible.`],
+  [/^(\.\w+) files need Calibre to be converted first\.\s*Install it with:\s*(.+)$/s, (m, ext, how) => `Les fichiers ${ext} doivent d'abord être convertis avec Calibre. Installez-le avec : ${how}`],
+  [/^Calibre could not convert this file\.( The file is DRM-protected: Calibre cannot open it\.)?(.*)$/s, (m, drm, rest) => `Calibre n'a pas pu convertir ce fichier.${drm ? " Le fichier est protégé par DRM : Calibre ne peut pas l'ouvrir." : ""}${rest}`],
+  [/^([^:\n]+\.\w{2,5}): (.+)$/s, (m, f, why) => { const t = french(why); return t === why ? m : `${f} : ${t}`; }],
   [/^(.+), voice (\d+) of (\d+)$/, (m, model, a, b) => `${model}, voix ${a} sur ${b}`],
   [/^Create (all|the missing) (\d+) samples(?:, about (\d+) min)?$/, (m, which, n, min) => `Créer les ${n} échantillons${which === "all" ? "" : " manquants"}${min ? `, environ ${min} min` : ""}`],
   [/^Creating the sample of (.+)$/, (m, v) => `Création de l'échantillon de ${french(v)}`],
@@ -2775,7 +2946,7 @@ function upload(files) {
     }).finally(renderTabs);
   });
   renderTabs();
-  chain.finally(() => { if (errors.length) $("err").textContent = errors.join(" "); layout(); });
+  chain.finally(() => { if (errors.length) $("err").replaceChildren(...errors.map(t => Object.assign(document.createElement("div"), { textContent:t }))); layout(); });   // one line each, each translated
 }
 function settings() {
   const chapters = countSelected(); if (!chapters.length) { fail("Tick at least one chapter."); return null; }
@@ -3088,6 +3259,9 @@ def serve_ui(args, port: int = 8765, open_browser: bool = True) -> int:
         items: list[dict] = json.loads(QUEUE_FILE.read_text())
     except (OSError, ValueError):
         items = []
+    if not isinstance(items, list):                  # a file of another shape (edited, or from another version): set aside
+        items = []
+    items = [q for q in items if isinstance(q, dict) and all(isinstance(q.get(k), str) for k in ("id", "title", "epub", "out", "status"))]
     for item in items:
         if item.get("status") == "running":          # interrupted last time
             item["status"] = "waiting"
@@ -3144,6 +3318,13 @@ def serve_ui(args, port: int = 8765, open_browser: bool = True) -> int:
         def send_audio(self, path: Path):
             data = path.read_bytes()
             start, end = 0, len(data) - 1
+            past = re.match(r"bytes=(\d+)-", self.headers.get("Range", ""))
+            if past and int(past.group(1)) >= len(data):     # asks for what is past the end of the file
+                self.send_response(416)
+                self.send_header("Content-Range", f"bytes */{len(data)}")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
             rng = re.match(r"bytes=(\d*)-(\d*)", self.headers.get("Range", ""))
             if rng and (rng.group(1) or rng.group(2)):       # Safari only plays audio served in ranges
                 if rng.group(1):
@@ -3161,7 +3342,17 @@ def serve_ui(args, port: int = 8765, open_browser: bool = True) -> int:
             self.end_headers()
             self.wfile.write(data[start:end + 1])
 
+        def from_elsewhere(self) -> bool:
+            """Only this Mac may use the app: a web page renamed to point at it (DNS rebinding) is refused."""
+            host = (self.headers.get("Host") or "").lower()
+            if host and host not in (f"127.0.0.1:{port}", f"localhost:{port}", f"[::1]:{port}"):
+                self.reply({"error": "forbidden"}, 403)
+                return True
+            return False
+
         def do_GET(self):
+            if self.from_elsewhere():
+                return
             url = urlparse(self.path)
             if url.path == "/":
                 body = PAGE.encode()
@@ -3225,6 +3416,8 @@ def serve_ui(args, port: int = 8765, open_browser: bool = True) -> int:
                 self.reply({"error": "not found"}, 404)
 
         def do_POST(self):
+            if self.from_elsewhere():
+                return
             origin = self.headers.get("Origin")
             if origin and urlparse(origin).netloc != self.headers.get("Host"):
                 return self.reply({"error": "forbidden"}, 403)   # only this page may drive the app

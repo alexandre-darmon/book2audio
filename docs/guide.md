@@ -101,6 +101,8 @@ The book is read as written. A few things are said the way a narrator would say 
 - Clock times: "7 h 12".
 - Dialogue dashes are not pronounced, and a dash inside a sentence becomes a short breath.
 - A scene break ("* * *") becomes a longer silence. Footnote marks are skipped.
+- The printed book's page numbers are skipped, and a sentence that a page cut in two is read in one go.
+- Every passage is brought to the same loudness, so the voice does not drop from one passage to the next.
 
 `--plain` turns all of this off.
 

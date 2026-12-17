@@ -1,0 +1,31 @@
+name: Mac
+
+# The app is made for the Mac, but GitHub's Mac machines can wait in line for a long time:
+# this run does not hold up pull requests. It runs on main, every week, and on demand.
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "17 4 * * 1"
+  workflow_dispatch:
+
+jobs:
+  tests:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "22"
+      - name: Install
+        run: pip install "pypdfium2>=5" mobi beautifulsoup4 imageio-ffmpeg soundfile numpy pytest reportlab playwright
+      - name: Install the browser for the page tests
+        run: python -m playwright install chromium
+      - name: Compile
+        run: python -m py_compile book2audio.py
+      - name: Test
+        run: python -m pytest -q -rs tests
