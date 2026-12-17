@@ -1,4 +1,5 @@
 """Reading books: PDF and EPUB, on files made here so nothing has to be downloaded."""
+import re
 import subprocess
 import sys
 import textwrap
@@ -140,9 +141,11 @@ def test_epub_page_numbers_are_not_read(tmp_path):
     assert not any(n in text for n in ("12", "13", "14", "15")), text
 
     path = tmp_path / "alone.epub"                    # converted books: the number on a line of its own
-    _epub(path, [f"<p>{SENTENCE * 10}</p><p>{n}</p><p>{SENTENCE * 10}</p><p>- {n + 1} -</p><p>{SENTENCE * 10}</p>" for n in (21, 23, 25)])
+    # the page ends in the middle of a sentence, which goes on after the number
+    _epub(path, [f"<p>{SENTENCE * 25}Il marchait</p><p>{n}</p><p>le long du fleuve. {SENTENCE * 25}Il marchait</p><p>- {n + 1} -</p><p>le long du fleuve.</p>"
+                 for n in (21, 23, 25)])
     for chapter in b.open_book(path, 100).chapters:
-        assert all(SENTENCE.strip() in p for p in chapter.paragraphs), chapter.paragraphs
+        assert not any(re.search(r"\d", p) for p in chapter.paragraphs), chapter.paragraphs
 
 
 def test_section_numbers_are_kept(tmp_path):
@@ -163,7 +166,7 @@ def test_numbers_that_are_not_pages_are_kept(tmp_path):
     for _ in range(3):
         paras = []
         for section in (1, 2, 3):
-            paras += [str(section), SENTENCE * 25, str(page), SENTENCE * 25]
+            paras += [str(section), SENTENCE * 25 + "Il marchait", str(page), "le long du fleuve. " + SENTENCE * 25]
             page += 1
         mixed.append(b.Chapter("Chapitre", paras))
     b._drop_page_numbers(mixed)
@@ -175,3 +178,26 @@ def test_numbers_that_are_not_pages_are_kept(tmp_path):
         heading, paras = b._html_to_paragraphs(html)
         assert kept in (heading, *paras)
     assert b._html_to_paragraphs(b'<p>Il dit<span class="pagenum"><a id="Page_vii">[Pg vii]</a></span> oui.</p>')[1] == ["Il dit oui."]
+
+
+def test_page_numbers_run_on_through_gaps_and_volumes():
+    chapters, page = [], 1
+    for volume in range(2):                          # two volumes in one file: the pages start again
+        page = 1
+        for _ in range(6):
+            paras = []
+            for _ in range(10):
+                paras += [SENTENCE * 30 + "et puis", str(page), "il partit. "]
+                page += 1
+            page += 4                                # a plate or a part title without a number
+            chapters.append(b.Chapter("Chapitre", paras))
+    b._drop_page_numbers(chapters)
+    assert not any(p.isdigit() for c in chapters for p in c.paragraphs)
+
+    one = [b.Chapter("Nouvelle", [x for n in range(1, 10) for x in (SENTENCE * 30 + "et puis", str(n), "il partit.")])]
+    b._drop_page_numbers(one)                        # a short story in one file
+    assert not any(p.isdigit() for p in one[0].paragraphs)
+
+    sonnets = [b.Chapter("Sonnets", [x for n in range(1, 155) for x in (str(n), SENTENCE * 9)])]
+    b._drop_page_numbers(sonnets)                    # numbered poems, each a complete text
+    assert sum(p.isdigit() for p in sonnets[0].paragraphs) == 154

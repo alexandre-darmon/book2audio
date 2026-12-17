@@ -75,3 +75,14 @@ def test_a_click_does_not_turn_the_passage_down():
     assert abs(loudness(out[rest]) / loudness(plain[rest]) - 1) < 0.05
     assert loudness(out[rest]) > 1.5 * loudness(quiet[rest])
     assert np.abs(out).max() <= 0.97
+
+
+def test_a_longer_burst_does_not_turn_a_short_passage_down():
+    quiet = speech(0.05, seconds=5, silence=0)
+    plain = b.level(quiet, RATE)
+    for ms in (60, 100, 200):
+        burst = quiet.copy()
+        burst[RATE: RATE + RATE * ms // 1000] = 0.9
+        out = b.level(burst, RATE)
+        rest = np.r_[0:RATE, RATE + RATE * ms // 1000:len(out)]
+        assert abs(loudness(out[rest]) / loudness(plain[rest]) - 1) < 0.15, ms

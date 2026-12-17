@@ -138,40 +138,41 @@ def _is_page_marker(tag) -> bool:
 def _drop_page_numbers(chapters: list["Chapter"]) -> None:
     """Page numbers left as paragraphs of their own, as converted books often have them.
 
-    They are told apart from the author's own numbers (sections that start again at 1,
-    years, numbered sayings) by how they run: a long chain going up one page at a time,
-    with about a page of text from one to the next."""
-    found = []                                       # (chapter, paragraph, value, characters read before it)
+    They are told apart from the author's own numbers (sections, years, numbered poems)
+    by two things: they run up one page at a time, a page of text apart, and the page
+    often ends in the middle of a sentence, which the author's numbers never do."""
+    found = []                                       # (chapter, paragraph, value, characters read before it, cuts a sentence)
     read = 0
     for ci, c in enumerate(chapters):
         for pi, p in enumerate(c.paragraphs):
             if m := _PAGE_NUMBER.fullmatch(p):
-                found.append((ci, pi, int(m.group(1)), read))
+                before = c.paragraphs[pi - 1] if pi else ""
+                after = c.paragraphs[pi + 1] if pi + 1 < len(c.paragraphs) else ""
+                cut = bool(before and not re.search(r"[.!?…:;»\"”)\]]\s*$", before)) or after[:1].islower()
+                found.append((ci, pi, int(m.group(1)), read, cut))
             read += len(p)
-    # the longest chain where each number is 1 to 3 more than the one before it (a blank page may have no number)
-    best: dict[int, tuple[int, int]] = {}            # value -> (chain length ending there, its index in found)
-    links: list[int] = []
-    for i, (_, _, v, _) in enumerate(found):
-        before = max((best[v - d] for d in (1, 2, 3) if v - d in best), default=(0, -1))
-        links.append(before[1])
-        if before[0] + 1 >= best.get(v, (0, -1))[0]:
-            best[v] = (before[0] + 1, i)
-    if not best:
-        return
-    length, i = max(best.values())
-    chain = []
-    while i >= 0:
-        chain.append(found[i])
-        i = links[i]
-    chain.reverse()
-    if length < 3 or all(pi == 0 for _, pi, _, _ in chain):     # numbers opening each chapter: the chapter's number
-        return
-    if len({ci for ci, _, _, _ in chain}) < 2 and length < 10:   # sections of one chapter: pages run on from chapter to chapter
-        return
-    per_page = sorted((b[3] - a[3]) / (b[2] - a[2]) for a, b in zip(chain, chain[1:]))
-    if not 400 <= per_page[len(per_page) // 2] <= 5000:         # a printed page holds about 1500 characters
-        return
-    drop = {(ci, pi) for ci, pi, _, _ in chain}
+    drop: set[tuple[int, int]] = set()
+    for _ in range(100):                             # chain after chain: a book may start its pages again, or skip some
+        best: dict[int, tuple[int, int]] = {}        # value -> (length of the chain ending there, its index in found)
+        links: list[int] = []
+        for i, (_, _, v, _, _) in enumerate(found):  # each number 1 to 6 more than the one before (plates, blank pages)
+            before = max((best[v - d] for d in range(1, 7) if v - d in best), default=(0, -1))
+            links.append(before[1])
+            if before[0] + 1 >= best.get(v, (0, -1))[0]:
+                best[v] = (before[0] + 1, i)
+        length, i = max(best.values(), default=(0, -1))
+        if length < 3:
+            break
+        chain = []
+        while i >= 0:
+            chain.append(found[i])
+            i = links[i]
+        chain.reverse()
+        per_page = sorted((b[3] - a[3]) / (b[2] - a[2]) for a, b in zip(chain, chain[1:]))
+        if 300 <= per_page[len(per_page) // 2] <= 6000 and sum(c[4] for c in chain) >= 0.3 * len(chain):
+            drop |= {(ci, pi) for ci, pi, *_ in chain}
+        taken = {id(c) for c in chain}
+        found = [f for f in found if id(f) not in taken]
     for ci, c in enumerate(chapters):
         c.paragraphs = [p for pi, p in enumerate(c.paragraphs) if (ci, pi) not in drop]
 
@@ -1181,18 +1182,21 @@ def level(audio, rate: int):
     if not n:
         return audio
     energy = np.sqrt(np.mean(audio[: n * frame].astype(np.float64).reshape(n, frame) ** 2, axis=1))
-    top = float(np.sort(energy)[::-1][min(n - 1, max(2, n // 100))])   # the voice at its loudest, past a pop or two
-    speech = np.minimum(energy[energy > top * 0.1], top)     # within 20 dB of it: speech
-    rms = float(np.sqrt(np.mean(speech ** 2))) if len(speech) else 0.0
+    voiced = energy[energy > 1e-4]
+    if not len(voiced):
+        return audio
+    typical = float(np.median(voiced))
+    # speech: within 20 dB of the typical moment, and not more than 12 dB above it, where a pop or a burst would be
+    speaking = (energy > typical * 0.1) & (energy <= typical * 4)
+    rms = float(np.sqrt(np.mean(energy[speaking] ** 2))) if speaking.any() else 0.0
     if rms < 1e-4:
         return audio
     gain = min(LEVEL_MAX_GAIN, max(1 / LEVEL_MAX_GAIN, LEVEL_RMS / rms))
+    frames = np.abs(audio[: n * frame].reshape(n, frame)[speaking])
+    gain = min(gain, 0.8 / max(float(np.percentile(frames, 99.9)), 1e-9))   # the voice itself stays clear of full scale
     out = audio.astype(np.float32) * gain
     over = np.abs(out) > 0.8
-    if over.mean() > 0.01:                           # the voice itself would go too loud, not just a pop: less gain
-        out *= 0.8 / float(np.percentile(np.abs(out), 99))
-        over = np.abs(out) > 0.8
-    if over.any():                                   # the odd peak is rounded off below full scale, not clipped
+    if over.any():                                   # a pop is rounded off below full scale, not clipped
         out[over] = np.sign(out[over]) * (0.8 + 0.17 * np.tanh((np.abs(out[over]) - 0.8) / 0.17))
     return out.astype(np.float32)
 
