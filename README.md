@@ -54,7 +54,7 @@ Voices, models, measured speeds, reading rules, PDF files and the command line a
 - Books bought on Amazon or Apple are DRM-protected and cannot be read.
 - Chapters come from the book's table of contents. A book that puts everything in one file gives one long chapter.
 - A PDF made of scanned pages has no text to read: run it through OCR first. See [PDF files](docs/guide.md#pdf-files) for how a PDF is read.
-- Footnote numbers and tables are skipped.
+- Footnote numbers, tables and the printed book's page numbers are skipped.
 
 ## Remove
 

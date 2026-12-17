@@ -131,6 +131,8 @@ def _is_page_marker(tag) -> bool:
     names = [*(tag.get("class") or []), tag.get("id") or ""]
     if "pagebreak" not in kind and not any(re.search(r"page.?(?:num|number|no\b|marker)|^(?:page|pg)[_-]?[\divxlcdm]+$", n, re.I) for n in names):
         return False
+    if "pagebreak" not in kind and tag.name not in ("span", "a") and not any(re.search(r"page.?(?:num|number|no\b|marker)", n, re.I) for n in names):
+        return False                                 # <p id="page_12">II</p>: the page starts on a real line
     text = tag.get_text().strip()                    # a block holding the whole page is not a marker: only its number is
     return not text or bool(_PAGE_MARK.fullmatch(text))
 
@@ -148,10 +150,13 @@ def _drop_page_numbers(chapters: list["Chapter"]) -> None:
             if m := _PAGE_NUMBER.fullmatch(p):
                 before = c.paragraphs[pi - 1] if pi else ""
                 after = c.paragraphs[pi + 1] if pi + 1 < len(c.paragraphs) else ""
-                cut = bool(before and not re.search(r"[.!?…:;»\"”)\]]\s*$", before)) or after[:1].islower()
+                # the sentence goes on after the number: "il marchait" 12 "le long du fleuve", "trans-" 12 "port"
+                # (a poem without punctuation ends a line without a stop too, but the next one starts with a capital)
+                cut = bool(before) and (after[:1].islower() or bool(re.search(r"[,\-–]\s*$", before)))
                 found.append((ci, pi, int(m.group(1)), read, cut))
             read += len(p)
     drop: set[tuple[int, int]] = set()
+    join: set[tuple[int, int]] = set()               # a number between two halves of one sentence
     for _ in range(100):                             # chain after chain: a book may start its pages again, or skip some
         best: dict[int, tuple[int, int]] = {}        # value -> (length of the chain ending there, its index in found)
         links: list[int] = []
@@ -171,10 +176,26 @@ def _drop_page_numbers(chapters: list["Chapter"]) -> None:
         per_page = sorted((b[3] - a[3]) / (b[2] - a[2]) for a, b in zip(chain, chain[1:]))
         if 300 <= per_page[len(per_page) // 2] <= 6000 and sum(c[4] for c in chain) >= 0.3 * len(chain):
             drop |= {(ci, pi) for ci, pi, *_ in chain}
+            join |= {(ci, pi) for ci, pi, _, _, cut in chain if cut}
         taken = {id(c) for c in chain}
         found = [f for f in found if id(f) not in taken]
     for ci, c in enumerate(chapters):
-        c.paragraphs = [p for pi, p in enumerate(c.paragraphs) if (ci, pi) not in drop]
+        kept: list[str] = []
+        glue = False
+        for pi, p in enumerate(c.paragraphs):
+            if (ci, pi) in drop:
+                glue = (ci, pi) in join and bool(kept)
+                continue
+            if glue:
+                word = re.match(r"[^\W\d_]+", p)
+                if re.search(r"[^\W\d_]-$", kept[-1]) and word and p[:1].islower():   # "trans-" "port", but "dit-" "elle"
+                    kept[-1] = kept[-1] + p if word.group().lower() in KEEP_HYPHEN else kept[-1][:-1] + p
+                else:
+                    kept[-1] = kept[-1] + " " + p
+            else:
+                kept.append(p)
+            glue = False
+        c.paragraphs = kept
 
 
 def _html_to_paragraphs(html: bytes) -> tuple[str | None, list[str]]:
@@ -1182,12 +1203,17 @@ def level(audio, rate: int):
     if not n:
         return audio
     energy = np.sqrt(np.mean(audio[: n * frame].astype(np.float64).reshape(n, frame) ** 2, axis=1))
-    voiced = energy[energy > 1e-4]
-    if not len(voiced):
+    # speech: within 20 dB of the voice at its loudest, so pauses, breaths and a noise floor are left out
+    speaking = energy > max(1e-4, 0.1 * float(np.percentile(energy, 90)))
+    if not speaking.any():
         return audio
-    typical = float(np.median(voiced))
-    # speech: within 20 dB of the typical moment, and not more than 12 dB above it, where a pop or a burst would be
-    speaking = (energy > typical * 0.1) & (energy <= typical * 4)
+    # a pop: a short run, at most 200 ms, more than 12 dB above the typical moment of speech. A raised
+    # voice lasts longer than that and is kept.
+    loud = speaking & (energy > 4 * float(np.median(energy[speaking])))
+    edges = np.flatnonzero(np.diff(np.r_[0, loud.astype(np.int8), 0]))
+    runs = list(zip(edges[::2], edges[1::2]))
+    if loud.sum() <= 0.05 * speaking.sum() and all(stop - start <= 10 for start, stop in runs):   # rare and brief
+        speaking &= ~loud
     rms = float(np.sqrt(np.mean(energy[speaking] ** 2))) if speaking.any() else 0.0
     if rms < 1e-4:
         return audio
