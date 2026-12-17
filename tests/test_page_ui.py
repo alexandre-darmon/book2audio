@@ -353,6 +353,9 @@ def server(tmp_path_factory):
     import pdf_fixtures
     home = tmp_path_factory.mktemp("uihome")
     patch = pytest.MonkeyPatch()
+    if "PLAYWRIGHT_BROWSERS_PATH" not in os.environ:     # Playwright finds its browser under the real home, not the test's
+        cache = Path.home() / ("Library/Caches" if sys.platform == "darwin" else ".cache") / "ms-playwright"
+        patch.setenv("PLAYWRIGHT_BROWSERS_PATH", str(cache))
     patch.setenv("HOME", str(home))
     patch.setattr(b, "QUEUE_FILE", home / "Audiobooks" / ".queue.json")
     patch.setattr(b, "load_published", lambda: None)            # no network
