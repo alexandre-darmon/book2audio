@@ -116,31 +116,62 @@ def _clean(text: str) -> str:
     return re.sub(r"\s+", " ", text).strip()
 
 
-# A page number of the printed book, as an EPUB marks it or prints it on a line of its own: "12", "[12]", "- 12 -", "p. 12".
-_PAGE_NUMBER = re.compile(r"[\[(\-–—\s]*(?:p(?:age|g)?\.?\s*)?(\d{1,4})[\])\-–—.\s]*", re.I)
+# A page number of the printed book on a line of its own: "12", "[12]", "- 12 -", "p. 12". Not "12.": that numbers a list.
+_PAGE_NUMBER = re.compile(r"[\[(\-–—\s]*(?:p(?:age|g)?\.?\s*)?(\d{1,4})[\])\-–—\s]*", re.I)
+# The same inside a marked element, where it may be roman, as front matter pages are: "[Pg vii]".
+_PAGE_MARK = re.compile(r"[\[(\-–—\s]*(?:p(?:age|g)?\.?\s*)?(?:\d{1,4}|[ivxlcdm]{1,7})[\])\-–—.\s]*", re.I)
 
 
 def _is_page_marker(tag) -> bool:
-    """<span epub:type="pagebreak" title="12">12</span>, <span class="pagenum">[12]</span>, <a id="page_12">12</a>..."""
+    """<span epub:type="pagebreak" title="12">12</span>, <span class="pagenum">[12]</span>, <a id="page_12">12</a>...
+    A heading is never one, nor a class that only asks for a new page ("page-break")."""
+    if tag.name in ("h1", "h2", "h3", "h4", "h5", "h6"):
+        return False
     kind = f"{tag.get('epub:type') or ''} {tag.get('role') or ''}".lower()
     names = [*(tag.get("class") or []), tag.get("id") or ""]
-    if "pagebreak" not in kind and not any(re.search(r"page.?(?:num|number|no\b|break|marker)|^p(?:age|g)?[_-]?\d+$", n, re.I) for n in names):
+    if "pagebreak" not in kind and not any(re.search(r"page.?(?:num|number|no\b|marker)|^(?:page|pg)[_-]?[\divxlcdm]+$", n, re.I) for n in names):
         return False
     text = tag.get_text().strip()                    # a block holding the whole page is not a marker: only its number is
-    return not text or bool(_PAGE_NUMBER.fullmatch(text) or re.fullmatch(r"[\[(\-–—\s]*[ivxlcdm]+[\])\-–—.\s]*", text, re.I))
+    return not text or bool(_PAGE_MARK.fullmatch(text))
 
 
 def _drop_page_numbers(chapters: list["Chapter"]) -> None:
     """Page numbers left as paragraphs of their own, as converted books often have them.
-    Only when they rise through the book: chapter or section numbers start again at 1, and stay."""
-    found = [(ci, pi, int(m.group(1))) for ci, c in enumerate(chapters) for pi, p in enumerate(c.paragraphs)
-             if (m := _PAGE_NUMBER.fullmatch(p))]
-    if len(found) < 3 or all(pi == 0 for _, pi, _ in found):     # numbers opening each chapter: the chapter's number
+
+    They are told apart from the author's own numbers (sections that start again at 1,
+    years, numbered sayings) by how they run: a long chain going up one page at a time,
+    with about a page of text from one to the next."""
+    found = []                                       # (chapter, paragraph, value, characters read before it)
+    read = 0
+    for ci, c in enumerate(chapters):
+        for pi, p in enumerate(c.paragraphs):
+            if m := _PAGE_NUMBER.fullmatch(p):
+                found.append((ci, pi, int(m.group(1)), read))
+            read += len(p)
+    # the longest chain where each number is 1 to 3 more than the one before it (a blank page may have no number)
+    best: dict[int, tuple[int, int]] = {}            # value -> (chain length ending there, its index in found)
+    links: list[int] = []
+    for i, (_, _, v, _) in enumerate(found):
+        before = max((best[v - d] for d in (1, 2, 3) if v - d in best), default=(0, -1))
+        links.append(before[1])
+        if before[0] + 1 >= best.get(v, (0, -1))[0]:
+            best[v] = (before[0] + 1, i)
+    if not best:
         return
-    values = [v for *_, v in found]
-    if values.count(1) > 1 or sum(b > a for a, b in zip(values, values[1:])) < 0.8 * (len(values) - 1):
+    length, i = max(best.values())
+    chain = []
+    while i >= 0:
+        chain.append(found[i])
+        i = links[i]
+    chain.reverse()
+    if length < 3 or all(pi == 0 for _, pi, _, _ in chain):     # numbers opening each chapter: the chapter's number
         return
-    drop = {(ci, pi) for ci, pi, _ in found}
+    if len({ci for ci, _, _, _ in chain}) < 2 and length < 10:   # sections of one chapter: pages run on from chapter to chapter
+        return
+    per_page = sorted((b[3] - a[3]) / (b[2] - a[2]) for a, b in zip(chain, chain[1:]))
+    if not 400 <= per_page[len(per_page) // 2] <= 5000:         # a printed page holds about 1500 characters
+        return
+    drop = {(ci, pi) for ci, pi, _, _ in chain}
     for ci, c in enumerate(chapters):
         c.paragraphs = [p for pi, p in enumerate(c.paragraphs) if (ci, pi) not in drop]
 
@@ -1140,7 +1171,7 @@ def level(audio, rate: int):
 
     The voice model makes each passage on its own, and some come out quieter than
     the rest. Only the moments with speech are measured, so a long silence does
-    not count as quiet, and peaks are never pushed past full scale."""
+    not count as quiet, and a click or a pop is not taken for the voice."""
     import numpy as np
 
     if not len(audio) or not rate:
@@ -1149,16 +1180,21 @@ def level(audio, rate: int):
     n = len(audio) // frame
     if not n:
         return audio
-    energy = np.sqrt(np.mean(audio[: n * frame].reshape(n, frame) ** 2, axis=1))
-    loud = energy[energy > energy.max() * 0.1]       # within 20 dB of the loudest moment: speech
-    rms = float(np.sqrt(np.mean(loud ** 2))) if len(loud) else 0.0
+    energy = np.sqrt(np.mean(audio[: n * frame].astype(np.float64).reshape(n, frame) ** 2, axis=1))
+    top = float(np.sort(energy)[::-1][min(n - 1, max(2, n // 100))])   # the voice at its loudest, past a pop or two
+    speech = np.minimum(energy[energy > top * 0.1], top)     # within 20 dB of it: speech
+    rms = float(np.sqrt(np.mean(speech ** 2))) if len(speech) else 0.0
     if rms < 1e-4:
         return audio
     gain = min(LEVEL_MAX_GAIN, max(1 / LEVEL_MAX_GAIN, LEVEL_RMS / rms))
-    peak = float(np.abs(audio).max()) * gain
-    if peak > 0.97:
-        gain *= 0.97 / peak
-    return (audio * gain).astype(np.float32)
+    out = audio.astype(np.float32) * gain
+    over = np.abs(out) > 0.8
+    if over.mean() > 0.01:                           # the voice itself would go too loud, not just a pop: less gain
+        out *= 0.8 / float(np.percentile(np.abs(out), 99))
+        over = np.abs(out) > 0.8
+    if over.any():                                   # the odd peak is rounded off below full scale, not clipped
+        out[over] = np.sign(out[over]) * (0.8 + 0.17 * np.tanh((np.abs(out[over]) - 0.8) / 0.17))
+    return out.astype(np.float32)
 
 
 def render_chapter(synth, script: list[tuple[str, float]], pcm: Path, tracker: Tracker | None = None, resume: bool = True):

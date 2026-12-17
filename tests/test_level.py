@@ -63,3 +63,15 @@ def test_resume_keeps_the_way_the_chapter_was_begun(tmp_path):
     b.render_chapter(Voice([0.05, 0.05]), script, pcm)
     passages = np.fromfile(pcm, dtype="<i2").astype(np.float32).reshape(3, -1) / 32767
     assert all(abs(loudness(p) / loudness(raw) - 1) < 0.05 for p in passages)
+
+
+def test_a_click_does_not_turn_the_passage_down():
+    quiet = speech(0.05, seconds=5, silence=0)
+    clicked = quiet.copy()
+    clicked[RATE: RATE + RATE // 50] = 0.9            # 20 ms pop, as a model sometimes makes
+    clicked[3 * RATE] = 0.95                         # and one sample near full scale
+    plain, out = b.level(quiet, RATE), b.level(clicked, RATE)
+    rest = np.r_[0:RATE, RATE + RATE // 50:3 * RATE, 3 * RATE + 1:len(out)]
+    assert abs(loudness(out[rest]) / loudness(plain[rest]) - 1) < 0.05
+    assert loudness(out[rest]) > 1.5 * loudness(quiet[rest])
+    assert np.abs(out).max() <= 0.97

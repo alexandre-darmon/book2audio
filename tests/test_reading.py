@@ -134,7 +134,7 @@ def test_epub_page_numbers_are_not_read(tmp_path):
     _epub(path, [
         f'<p>{SENTENCE * 8}<span epub:type="pagebreak" id="page12" title="12">12</span>{SENTENCE * 8}</p>'
         f'<p>{SENTENCE * 6}<span class="pagenum"><a id="Page_13">[13]</a></span> {SENTENCE * 6}</p>'
-        f'<div role="doc-pagebreak" aria-label="14">14</div><p>{SENTENCE * 6}<a id="p15" class="calibre">15</a></p>',
+        f'<div role="doc-pagebreak" aria-label="14">14</div><p>{SENTENCE * 6}<a id="page15" class="calibre">15</a></p>',
     ])
     text = " ".join(b.open_book(path, 100).chapters[0].paragraphs)
     assert not any(n in text for n in ("12", "13", "14", "15")), text
@@ -150,3 +150,28 @@ def test_section_numbers_are_kept(tmp_path):
     _epub(path, ["".join(f"<p>{n}</p><p>{SENTENCE * 10}</p>" for n in (1, 2, 3)) for _ in range(3)])
     for chapter in b.open_book(path, 100).chapters:
         assert [p for p in chapter.paragraphs if p.isdigit()] == ["1", "2", "3"]
+
+
+def test_numbers_that_are_not_pages_are_kept(tmp_path):
+    years = [[SENTENCE * 60, str(y), SENTENCE * 60] for y in (1940, 1941, 1942, 1943)]      # a memoir, a year per part
+    chapters = [b.Chapter(f"Partie {i}", list(p)) for i, p in enumerate(years, 1)]
+    b._drop_page_numbers(chapters)
+    assert [p for c in chapters for p in c.paragraphs if p.isdigit()] == ["1940", "1941", "1942", "1943"]
+
+    # sections starting again at 1 in each chapter, among page numbers on lines of their own: only the pages go
+    mixed, page = [], 101
+    for _ in range(3):
+        paras = []
+        for section in (1, 2, 3):
+            paras += [str(section), SENTENCE * 25, str(page), SENTENCE * 25]
+            page += 1
+        mixed.append(b.Chapter("Chapitre", paras))
+    b._drop_page_numbers(mixed)
+    assert all([p for p in c.paragraphs if p.isdigit()] == ["1", "2", "3"] for c in mixed)
+
+    for html, kept in ((b'<h1 class="chapter pagebreak">IV</h1><p>Texte.</p>', "IV"),       # a heading asking for a new page
+                       (b'<p id="p3" class="center">II</p><p id="p4">Vers.</p>', "II"),       # ids that number paragraphs
+                       (b'<p id="p3">Mil</p><p>Vers.</p>', "Mil")):
+        heading, paras = b._html_to_paragraphs(html)
+        assert kept in (heading, *paras)
+    assert b._html_to_paragraphs(b'<p>Il dit<span class="pagenum"><a id="Page_vii">[Pg vii]</a></span> oui.</p>')[1] == ["Il dit oui."]
