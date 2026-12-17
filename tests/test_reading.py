@@ -201,3 +201,43 @@ def test_page_numbers_run_on_through_gaps_and_volumes():
     sonnets = [b.Chapter("Sonnets", [x for n in range(1, 155) for x in (str(n), SENTENCE * 9)])]
     b._drop_page_numbers(sonnets)                    # numbered poems, each a complete text
     assert sum(p.isdigit() for p in sonnets[0].paragraphs) == 154
+
+
+def test_old_mobi_page_numbers_are_not_read(tmp_path):
+    # an old MOBI unpacks to one HTML page: it goes through the EPUB reader, page numbers included
+    html = tmp_path / "book.html"
+    body = "".join(f"<mbp:pagebreak/><h2>Chapitre {c}</h2>"
+                   + "".join(f"<p>{SENTENCE * 30}et puis</p><p>{p}</p><p>il partit. {SENTENCE * 5}</p>" for p in range(c * 10, c * 10 + 6))
+                   for c in range(1, 4))
+    html.write_text(f"<html><body>{body}</body></html>", encoding="utf-8")
+    out = tmp_path / "book.epub"
+    b.html_to_epub(html, out, "Livre")
+    book = b.open_book(out, 100)
+    assert len(book.chapters) == 3
+    assert not any(p.isdigit() for c in book.chapters for p in c.paragraphs)
+    assert all("et puis il partit." in " ".join(c.paragraphs) for c in book.chapters)
+
+
+def test_pdf_page_numbers_left_in_the_text_are_not_read(tmp_path):
+    # numbers the running-head check cannot see (printed at varying places) are caught by the same rule as in an EPUB
+    chapters = [b.Chapter("Chapitre", [x for n in range(c * 8, c * 8 + 8) for x in (SENTENCE * 30 + "et puis", str(n), "il partit.")])
+                for c in range(1, 4)]
+    b._drop_page_numbers(chapters)
+    assert not any(p.isdigit() for c in chapters for p in c.paragraphs)
+    assert chapters[0].paragraphs[0].endswith("et puis il partit.")
+
+
+def test_pdfs_opened_at_the_same_time_do_not_crash(tmp_path):
+    # the page opens a dropped PDF while the queue opens another: the PDF library is not made for that
+    import threading
+    paths = []
+    for i in range(4):
+        paths.append(tmp_path / f"b{i}.pdf")
+        pdf_fixtures.make(str(paths[-1]), outline=bool(i % 2))
+    books = []
+    threads = [threading.Thread(target=lambda p=p: books.append(b.read_pdf(p, 500))) for p in paths * 3]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert len(books) == 12 and all(len(x.chapters) == 4 for x in books)

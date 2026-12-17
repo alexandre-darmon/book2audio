@@ -559,9 +559,19 @@ def _pdf_render_cover(page) -> bytes:
     return result.stdout if result.returncode == 0 else b""
 
 
+_PDFIUM = threading.Lock()
+
+
 def read_pdf(path: Path, min_chars: int = 500) -> Book:
     """A PDF book: drop running heads, page numbers and footnotes, glue lines back into paragraphs,
     and find the chapters in the PDF's bookmarks, or in its headings when it has none."""
+    # The PDF library crashes the whole app if two threads use it at once, and the page
+    # can open a dropped PDF while the queue opens the next one.
+    with _PDFIUM:
+        return _read_pdf(path, min_chars)
+
+
+def _read_pdf(path: Path, min_chars: int) -> Book:
     try:
         import pypdfium2 as pdfium
         import pypdfium2.raw as raw
@@ -782,6 +792,7 @@ def read_pdf(path: Path, min_chars: int = 500) -> Book:
             cover = b""
     pdf.close()
     language = guess_language(" ".join(text for _, _, text, _ in blocks))
+    _drop_page_numbers(chapters)                     # one the running heads missed: printed inside the text, or on few pages
     chapters = [c for c in chapters if c.chars >= min_chars]
     return Book(title, author, language, chapters, cover, ".jpg" if cover else "")
 
