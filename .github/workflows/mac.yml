@@ -14,6 +14,8 @@ on:
 
 jobs:
   tests:
+    # Apple Silicon (macos-26) is what the app runs on, but its machines can be scarce;
+    # the Intel Mac nearly always gets one, so a Mac run is seldom left without a result.
     strategy:
       fail-fast: false
       matrix:
