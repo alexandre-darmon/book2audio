@@ -1,17 +1,20 @@
 name: Mac
 
 # The app is made for the Mac, but GitHub's Mac machines can wait in line for a long time:
-# this run does not hold up pull requests. It runs on main, every week, and on demand.
+# this run does not hold up other pull requests. It runs on main, every week, on demand,
+# and on a pull request that changes this file, to try it before it is merged.
 on:
   push:
     branches: [main]
+  pull_request:
+    paths: [.github/workflows/mac.yml]
   schedule:
     - cron: "17 4 * * 1"
   workflow_dispatch:
 
 jobs:
   tests:
-    runs-on: macos-latest
+    runs-on: macos-14                # Apple Silicon like macos-latest, and less often short of machines
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
