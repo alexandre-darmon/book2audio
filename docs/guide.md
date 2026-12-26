@@ -16,9 +16,15 @@ The voice model downloads once, the first time you use it. After that, models ar
 
 Audio files go to `~/Audiobooks/<book title>/`, from the page and from the command line alike (`-o` picks another folder).
 
-While a book is being read, the page shows the percentage done and the time left, and the Mac is kept awake. Keep the lid open and the charger plugged in: closing the lid still puts it to sleep.
+While a book is being read, the page shows the percentage done and the time left, and the Mac is kept awake. Keep the lid open and the charger plugged in: nothing can keep a Mac awake with its lid closed. On battery, book2audio reminds you of this when the reading starts.
 
-**Pause** stops after the current passage. You can pause at any time, and a crash or a reboot loses nothing: the queue is kept, and the position inside the current chapter is saved after every passage. At the next launch the page shows the queue as it was, and "Resume reading" continues at the exact passage where it stopped, with the same voice. A book that fails is marked as failed and the next one starts. The `.m4b` audiobook of a book is rebuilt at the end of each run with every chapter finished so far.
+**Pause** stops after the current passage. You can pause at any time, and a crash or a reboot loses nothing: the queue is kept, and the position inside the current chapter is saved after every passage.
+
+If the reading is cut by something else (a crash, a power cut, a restart of the Mac), it carries on by itself where it stopped: at the next login, book2audio starts again in the background, without opening the page, as long as books are waiting. This login item is removed when the queue is finished, or when you press Pause or quit. If you open book2audio yourself after a crash, the reading also carries on at once.
+
+A night is not lost to one odd sentence: a passage the voice cannot read is tried again, then sentence by sentence, and only what cannot be read is left out (the queue says how many passages). If the voice can read nothing three passages in a row, the book stops there, as failed, and the next one starts. Pocket TTS and Kyutai run in a process of their own: if it stops, it is started again; if it stops answering, it is stopped after a few minutes and started again.
+
+A book that fails is marked as failed and the next one starts; its audiobook is still built with the chapters already read. The `.m4b` audiobook of a book is rebuilt at the end of each run with every chapter finished so far, and a good one is only ever replaced by a complete one. Before reading, book2audio checks that the disk has room for the book; a disk that fills up anyway is said plainly, and everything read so far is kept. If the copy to iCloud Drive fails, the book is still ready on this Mac, and the queue says so.
 
 To remove it: `uv tool uninstall book2audio` and delete `~/Applications/book2audio.app`. Audio files stay in `~/Audiobooks`, models in `~/.cache/huggingface`.
 

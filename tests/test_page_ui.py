@@ -497,3 +497,16 @@ def test_several_books_in_a_browser_in_french(server):
             assert not errors, errors
         finally:
             browser.close()
+
+
+@needs_node
+def test_night_messages_are_french():
+    texts = [b.DISK_FULL, "Not copied to iCloud Drive: it is not enabled on this Mac.",
+             "Not copied to iCloud Drive: the copy failed. The audiobook is in its folder on this Mac.",
+             "1 passage the voice could not read was left out.", "4 passages the voice could not read were left out.",
+             "Failed: Not enough free space on the disk: this book needs about 1.2 GB, and 350 MB are free. Free up some space, then start again.",
+             "Failed: The voice could not read 3 passages in a row. Start the queue again; if it fails at the same place, try another voice or model."]
+    out = french_of(texts)
+    assert all(f != t for t, f in zip(texts, out)), out
+    assert out[3] == "Un passage que la voix n'a pas su lire a été omis."
+    assert "1,2 Go" in out[5] and "350 Mo" in out[5] and out[5].startswith("Échec : Pas assez de place")

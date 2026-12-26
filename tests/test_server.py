@@ -96,6 +96,8 @@ def app(tmp_path_factory):
     patch.setattr(b, "ICLOUD", home / "Library" / "Mobile Documents" / "com~apple~CloudDocs")
     patch.setattr(b, "load_published", lambda: None)        # no network
     patch.setattr(b, "notify", lambda message: None)
+    login: list[bool] = []                                   # what the app asked of the login item, in order
+    patch.setattr(b, "resume_at_login", login.append)
 
     def fake_run_book(book, selection, language, args, out_dir):     # reads nothing, until it is stopped
         b.REPORT.plan([{"n": n, "title": book.chapters[n - 1].title, "chars": 1000, "done": False} for n in selection])
@@ -106,7 +108,7 @@ def app(tmp_path_factory):
     url, thread = start_server(free_port())
     pdf = home / "book.pdf"
     pdf_fixtures.make(str(pdf), outline=True, title="Le Livre")
-    yield {"url": url, "home": home, "pdf": pdf.read_bytes(), "epub": epub_bytes(),
+    yield {"url": url, "home": home, "pdf": pdf.read_bytes(), "epub": epub_bytes(), "login": login,
            "bare": epub_bytes(title="Sans couverture", cover=False)}
     # stop and close the server before the real home folder comes back, so it never writes there
     idle(url)
@@ -454,8 +456,11 @@ def test_queue_file_comes_back_after_a_restart(app, tmp_path, monkeypatch):
     monkeypatch.setattr(b, "QUEUE_FILE", queue_file)
     url, thread = start_server(free_port())
     try:
-        queue = call(url, "/status")[1]["queue"]
-        assert [(q["id"], q["status"]) for q in queue] == [("1", "waiting"), ("2", "done"), ("3", "error")]
+        # it was interrupted, so it carries on by itself: here its book file is gone, so it fails at once
+        deadline = time.time() + 10
+        while (queue := call(url, "/status")[1]["queue"])[0]["status"] in ("waiting", "running") and time.time() < deadline:
+            time.sleep(0.05)
+        assert [(q["id"], q["status"]) for q in queue] == [("1", "error"), ("2", "done"), ("3", "error")]
         assert queue[0]["done"] == 1 and queue[0]["chapters"] == 2        # the chapter already made is counted
         assert queue[2]["note"] == "boom"
     finally:
@@ -680,3 +685,69 @@ def test_voices_unknown_are_refused(app):
         status, reply = call(url, "/voices", job)
         assert status == 400 and reply["error"], job
     assert not call(url, "/status")[1]["running"]
+
+
+# ---- a night without anyone watching ----
+
+def test_the_queue_starts_again_by_itself_at_login_only_while_books_wait(app):
+    url = app["url"]
+    clear_queue(url)
+    app["login"].clear()
+    call(url, "/queue/add", {"id": open_book(app, "pdf")["id"], "chapters": [1]})
+    call(url, "/queue/start")
+    wait_until(lambda: call(url, "/status")[1]["queue"][0]["status"] == "running")
+    assert app["login"] == [True]                          # reading: a power cut or a restart would carry on
+    idle(url)
+    assert app["login"][-1] is False                       # stopped on purpose: nothing starts at login
+    clear_queue(url)
+    app["login"].clear()
+    call(url, "/queue/start")
+    wait_until(lambda: not call(url, "/status")[1]["running"])
+    assert app["login"] == [True, False]                   # the queue finished: taken away
+
+
+@pytest.mark.parametrize("at_login", [False, True])
+def test_an_interrupted_reading_carries_on_by_itself(tmp_path, monkeypatch, at_login):
+    # after a crash the app is opened again by hand: the page opens and the reading carries on;
+    # at login it is started by the system: the reading carries on, and no page pops up
+    monkeypatch.setattr(b, "REPORT", b.REPORT)
+    monkeypatch.setattr(b, "notify", lambda message: None)
+    monkeypatch.setattr(b, "resume_at_login", lambda on: None)
+    monkeypatch.setattr(b, "load_published", lambda: None)
+    if at_login:
+        monkeypatch.setenv("BOOK2AUDIO_RESTARTED", "queue")
+    opened, read = [], []
+    monkeypatch.setattr(b.webbrowser, "open", opened.append)
+
+    def fake_run_book(book, selection, language, args, out_dir):
+        read.append(book.title)
+        return ["1 passage the voice could not read was left out."]
+    monkeypatch.setattr(b, "run_book", fake_run_book)
+    source = tmp_path / "livre.epub"
+    source.write_bytes(epub_bytes(title="Le Quai"))
+    queue_file = tmp_path / ".queue.json"
+    queue_file.write_text(json.dumps([{"id": "1", "title": "Le Quai", "epub": str(source), "out": str(tmp_path / "out"),
+                                       "chapters": [1], "status": "running", "note": ""}]))
+    monkeypatch.setattr(b, "QUEUE_FILE", queue_file)
+    port = free_port()
+    args = argparse.Namespace(out=None, lang=None, model="pocket", voice=None, iphone=False, min_chars=500, speed=1.0,
+                              lang_code=None, no_titles=False, plain=False, format="m4a", no_m4b=False)
+    thread = threading.Thread(target=b.serve_ui, args=(args, port, True), daemon=True)
+    thread.start()
+    url = f"http://127.0.0.1:{port}"
+    try:
+        q = wait_until(lambda: (lambda q: q if q[0]["status"] == "done" else None)(call(url, "/status")[1]["queue"])
+                       if _up(url) else None)
+        assert read == ["Le Quai"]
+        assert q[0]["note"] == "1 passage the voice could not read was left out."
+        assert opened == ([] if at_login else [f"{url}/"])
+    finally:
+        call(url, "/quit")
+        thread.join(10)
+
+
+def _up(url):
+    try:
+        return urllib.request.urlopen(url + "/status", timeout=1).status == 200
+    except OSError:
+        return False
