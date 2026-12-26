@@ -81,6 +81,7 @@ PAUSE_SENTENCE = 0.15   # seconds of silence between chunks of one paragraph
 PAUSE_PARAGRAPH = 0.55  # between paragraphs
 PAUSE_TITLE = 1.0       # after the chapter title
 PAUSE_SCENE = 1.4       # at a scene break ("* * *")
+PAUSE_CHAPTER = 2.5     # at the end of a chapter, before the next title
 MAX_CHARS = 350         # max characters sent to the model at once
 
 
@@ -91,6 +92,7 @@ MAX_CHARS = 350         # max characters sent to the model at once
 class Chapter:
     title: str
     paragraphs: list[str] = field(default_factory=list)
+    named: bool = True          # False for a title made up here ("Section 3", "Pages 12–45"): it is not read aloud
 
     @property
     def chars(self) -> int:
@@ -199,25 +201,167 @@ def _drop_page_numbers(chapters: list["Chapter"]) -> None:
         c.paragraphs = kept
 
 
-def _html_to_paragraphs(html: bytes) -> tuple[str | None, list[str]]:
-    """Return (first heading, paragraphs) of one XHTML document."""
+_NOTE_KIND = re.compile(r"\b(?:doc-)?(?:footnotes?|endnotes?|rearnotes?)\b", re.I)
+_NOTE_NAME = re.compile(r"note|fn\d|ftn|foot|_fn|^fn", re.I)
+_NOTE_CALL = re.compile(r"[\[(]?(?:\d{1,3}|[*†‡§]{1,3}|[a-z])[\])]?\.?|\[[A-Z]\]")
+_NOTE_START = re.compile(r"\s*[\[(]?(?:\d{1,3}|[*†‡§]{1,3}|[a-zA-Z])[\]).]?\s")
+_LEAVES = ("p", "li", "dd", "dt", "aside", "div", "section", "blockquote")
+_HEADINGS = ("h1", "h2", "h3", "h4", "h5", "h6")
+
+
+def _leaf(block) -> bool:
+    """A block small enough to be one note: never a wrapper holding a chapter, a heading or many paragraphs."""
+    return block is not None and block.name in _LEAVES and not block.find(_HEADINGS) \
+        and len(block.find_all(BLOCKS)) <= 2 and len(block.get_text()) < 3000
+
+
+def _starts(a, block) -> bool:
+    """The link is the first thing in its block, empty anchors aside: "<p><a href=...>1</a>. Voir..."."""
+    for x in block.descendants:
+        if x is a:
+            return True
+        if isinstance(x, str) and x.strip():
+            return False
+    return False
+
+
+def _note_of(body, anchor: str):
+    """The block holding the note an anchor names, or None if no small block holds only it."""
+    tag = body.find(id=anchor) or body.find(attrs={"name": anchor})
+    if tag is None:
+        return None
+    if tag.name not in _LEAVES and not tag.get_text().strip():  # <a id="n1"/>: the note is the block it opens, or the next one
+        parent = tag.find_parent(_LEAVES)
+        if parent is not None and _leaf(parent) and _starts(tag, parent) and parent.get_text().strip():
+            return parent
+        nxt = tag.find_next_sibling(True)
+        return nxt if nxt is not None and _leaf(nxt) else None
+    block = tag if tag.name in _LEAVES else tag.find_parent(_LEAVES)
+    return block if _leaf(block) else None
+
+
+def _drop_notes(body) -> None:
+    """Footnotes are not read: neither the call in the text ("partit1") nor the note itself.
+
+    A link is a note call when the book says so (epub:type="noteref", a class or an anchor
+    named after notes), or when it is a number glued to a word ("partit1"). Its target is
+    left out only when it is a small block that is clearly the note: it links back to the
+    call, starts with the same number, or the book marks it as a note."""
+    has_calls = any(sup.find("a", href=True) for sup in body.find_all("sup"))
+    calls, notes, call_ids = [], [], set()
+    for a in body.find_all("a"):
+        text = a.get_text().strip()
+        if not _NOTE_CALL.fullmatch(text) or a.find_parent(_HEADINGS):
+            continue                                 # a number in a heading links to the contents: it is the chapter's number
+        block = a.find_parent(BLOCKS)
+        if block is not None and _starts(a, block):
+            continue                                 # the back-link at the start of a note, not a call
+        kind = f"{a.get('epub:type') or ''} {a.get('role') or ''}".lower()
+        names = " ".join([*(a.get("class") or []), a.get("id") or ""])
+        href = a.get("href") or ""
+        target = unquote(href.partition("#")[2])
+        sure = "noteref" in kind or bool(_NOTE_NAME.search(names)) or bool(target and _NOTE_NAME.search(target))
+        before = a.find_previous(string=True)        # the word before it, even across <span> or <i>
+        glued = bool(before) and before.find_parent(BLOCKS) is block and re.search(r"[^\W\d_][»”’)]?$", before) is not None
+        mark = text.strip("[]().")
+        if not sure and not (glued and mark.isdigit() and "#" in href):
+            continue                                 # "règle n°12", "chap.3": a number after a sign is not glued to a word
+        calls.append(a)
+        call_ids |= {a.get("id"), a.get("name")} - {None}
+        if href.startswith("#") and target:
+            notes.append((target, mark, sure))
+    doomed = []
+    for target, mark, sure in notes:
+        note = _note_of(body, target)
+        if note is None or any(c in note.descendants or c is note for c in calls):
+            continue
+        links_back = any((x.get("href") or "").partition("#")[2] in call_ids for x in note.find_all("a"))
+        same_number = re.match(rf"\s*[\[(]?{re.escape(mark)}[\]).]?\s", note.get_text() + " ")
+        if links_back or same_number or sure and (note.name in ("li", "aside", "dd") or _NOTE_START.match(note.get_text() + " ")):
+            doomed.append(note)
+    for a in body.find_all("a", href=re.compile("#")):   # a note in a file of notes: "<a href="c1.xhtml#r1">1</a>. Voir..."
+        block = a.find_parent(_LEAVES)
+        if block is not None and _NOTE_CALL.fullmatch(a.get_text().strip()) and not a.find_parent(_HEADINGS) \
+                and _leaf(block) and _starts(a, block) and len(block.get_text().strip()) > len(a.get_text().strip()) + 1:
+            doomed.append(block)
+    for a in calls:
+        wrapper = a.parent
+        a.decompose()
+        if wrapper is not None and wrapper.name in ("span", "sup", "small") and not wrapper.get_text().strip():
+            wrapper.decompose()
+    for tag in doomed:
+        if not tag.decomposed:
+            tag.decompose()
+    for tag in body.find_all(True):                  # notes the book marks as notes
+        if tag.decomposed or tag.name in ("body", "html"):
+            continue
+        kind = f"{tag.get('epub:type') or ''} {tag.get('role') or ''}"
+        if (_NOTE_KIND.search(kind) or tag.name == "aside" and re.search(r"\bnote\b", kind)) and not tag.find(_HEADINGS[:3]):
+            tag.decompose()
+    for tag in body.find_all(["div", "section", "aside", "ol", "ul", "dl"]):   # <div class="footnotes"> under a text with calls
+        if not tag.decomposed and (calls or has_calls) and not tag.find(_HEADINGS) and _NOTE_START.match(tag.get_text() + " ") \
+                and any(re.fullmatch(r"(?:foot|end)-?notes?|notes|fn|ftn|footnotes?-?(?:area|section|block)", c, re.I) for c in tag.get("class") or []):
+            tag.decompose()
+    for tag in body.find_all(["div", "section", "ol", "ul", "dl", "aside"]):   # a block of notes left empty
+        if not tag.decomposed and not tag.get_text().strip() and not tag.find(["img", "svg", "image"]) \
+                and re.search(r"note|fn|foot", " ".join(tag.get("class") or []), re.I):
+            tag.decompose()
+
+
+SPLIT = "\x00"                  # marks where a chapter starts inside a file: "\x00" + its number + "\x00"
+SCENE_BREAK = "* * *"
+
+
+def _html_to_paragraphs(html: bytes, anchors: list[str] = ()) -> tuple[str | None, list[str]]:
+    """Return (first heading, paragraphs) of one XHTML document.
+
+    anchors are the ids where the table of contents starts a chapter inside this file:
+    a paragraph SPLIT + i + SPLIT is put where the i-th one starts."""
     from bs4 import BeautifulSoup
 
-    soup = BeautifulSoup(html, "html.parser")
+    soup = BeautifulSoup(html.replace(b"\x00", b""), "html.parser")
     body = soup.body or soup
+    for i, anchor in enumerate(anchors):
+        mark = f"\n\n{SPLIT}{i}{SPLIT}\n\n"
+        if anchor in (body.get("id"), body.get("name")) or soup.html is not None and anchor == soup.html.get("id"):
+            body.insert(0, mark)                     # <body id="ch2">: the chapter is the whole file
+            continue
+        tag = body.find(id=anchor) or body.find(attrs={"name": anchor})
+        if tag is not None:                          # right where the anchor is: <a id="c2"/> in a wrapper, at the end of a paragraph...
+            tag.insert_before(mark)
+    # An empty paragraph left as a blank line, found before page numbers are taken out:
+    # <p><a id="page_12"/></p> is a page, not a blank line.
+    blank = [p for p in body.find_all("p") if not p.get_text().strip()
+             and all(t.name == "br" or t.name == "span" and not t.get("id") for t in p.find_all(True))]
     # Things nobody wants read aloud: code, footnote markers, menus, tables.
     for tag in body.find_all(["script", "style", "nav", "table", "svg", "head"]):
         tag.decompose()
     for tag in body.find_all(_is_page_marker):        # the printed book's page numbers
         tag.decompose()
+    _drop_notes(body)
     for tag in body.find_all("sup"):
         mark = tag.get_text().strip()
+        before = tag.find_previous(string=True)
+        if mark in ("2", "3") and not tag.find("a") and before and re.search(r"\d\s?[kcm]?m$", before):
+            tag.replace_with("²" if mark == "2" else "³")    # 20 m<sup>2</sup>
+            continue
         if tag.find("a") or not mark or re.fullmatch(r"[\d*†‡\[\]().,\s]+", mark):
             tag.decompose()                          # a footnote mark
         else:
             tag.unwrap()                             # part of a word: XIX<sup>e</sup>, 1<sup>er</sup>, M<sup>me</sup>
+    # A scene break: a rule, or an empty paragraph left as a blank line. Some books put an empty
+    # paragraph between all their paragraphs: those are only spacing, not breaks.
+    for hr in body.find_all("hr"):
+        hr.replace_with(f"\n\n{SCENE_BREAK}\n\n")
+    spacers = [p for p in blank if not p.decomposed]
+    if spacers and 4 * len(spacers) <= sum(1 for p in body.find_all("p") if p.get_text().strip()):
+        for p in spacers:
+            p.replace_with(f"\n\n{SCENE_BREAK}\n\n")
+    for heading in body.find_all(["h1", "h2", "h3", "h4", "h5", "h6"]):
+        for br in heading.find_all("br"):            # "Chapitre 1<br/>Le départ": two lines of the title
+            br.replace_with("\n\n")
     heading = body.find(["h1", "h2", "h3"])
-    heading_text = _clean(heading.get_text(" ")) if heading else None
+    heading_text = _title_lines(re.split(r"\n\s*\n", re.sub(f"{SPLIT}\\d+{SPLIT}", "", heading.get_text(" ")))) if heading else None
     for br in body.find_all("br"):
         br.replace_with("\n")
     for tag in body.find_all(BLOCKS):
@@ -227,18 +371,90 @@ def _html_to_paragraphs(html: bytes) -> tuple[str | None, list[str]]:
     return heading_text or None, [p for p in paragraphs if p]
 
 
-def _toc_labels(z: zipfile.ZipFile, manifest: list[dict], base: str) -> dict[str, str]:
-    """Map 'path of a file inside the epub' -> 'chapter title from the table of contents'."""
+def _title_lines(lines: list[str]) -> str:
+    """The lines of a title as one: "Chapitre 1", "Le départ" -> "Chapitre 1. Le départ"."""
+    out = ""
+    for line in (_clean(l) for l in lines):
+        if re.search(r"\w", line):
+            out = f"{out}{'' if not out or re.search(r'[.:;!?…—–-]$', out) else '.'} {line}".strip()
+    return out
+
+
+def _words(text: str) -> str:
+    return " ".join(re.findall(r"\w+", text.lower()))
+
+
+def _label_line(line: str) -> bool:
+    """A line that numbers a chapter: "Chapitre 2", "II", "PREMIÈRE PARTIE", "1."."""
+    return len(line) <= 40 and not re.search(r"[!?…»”]$", line) and (
+        bool(re.search(r"\d", line)) or roman(line.strip(" .")) is not None
+        or bool(re.search(rf"\b(?:{_PARTS})\b", line, re.I)) or line.isupper())
+
+
+def _strip_title(title: str, paragraphs: list[str]) -> tuple[str, list[str]]:
+    """The chapter's own heading at the start of its text is not read again after its title.
+
+    The table of contents and the heading often differ a little: "Chapitre 1 : Le départ" and
+    "CHAPITRE 1" then "Le départ", or only "Le départ" in the contents. When the heading says
+    more than the contents ("Chapitre 2" above "La fuite"), the heading becomes the title.
+    An epigraph above the heading stays in the text, and a line of dialogue is never taken
+    for the heading: "— Maman !" in a chapter called "Maman"."""
+    wanted = _words(title)
+    if not wanted:
+        return title, paragraphs
+    lines = []
+    for p in paragraphs[:4]:
+        if len(p) > 150:
+            break
+        lines.append(p)
+    end = title.strip()[-1:]
+
+    def heading_like(line: str) -> bool:
+        return not re.match(r"\s*[—–\-«“\"]", line) and (not re.search(r"[!?…»”]$", line) or line.strip()[-1:] == end)
+    for j in range(len(lines)):
+        for k in (1, 2, 3):
+            part = lines[j:j + k]
+            if len(part) < k or not all(heading_like(l) for l in part):
+                break
+            if _words(" ".join(part)) == wanted:
+                before = lines[:j]
+                if before and all(_label_line(l) for l in before):
+                    return _title_lines([*before, title]), paragraphs[j + k:]
+                if not before or all(re.match(r"\s*[«“\"]", l) or not re.search(r"[.!?…]$", l) for l in before) \
+                        and any(re.match(r"\s*[«“\"]", l) for l in before):
+                    return title, paragraphs[:j] + paragraphs[j + k:]   # an epigraph above the heading stays
+                return title, paragraphs
+    if lines and re.fullmatch(r"[\dIVXLC]{1,6}\.?", lines[0].strip()) and _words(lines[0]) in wanted.split():
+        return title, paragraphs[1:]                 # "1" above the text of "Chapitre 1"
+    if lines and _label_line(title) and re.match(rf"\s*(?:(?:{_PARTS})\b|\d)", lines[0], re.I) and len(lines[0]) <= 60 and heading_like(lines[0]) and not re.search(r"[.!?…]$", lines[0]) \
+            and _words(lines[0]).startswith(wanted + " "):
+        return lines[0], paragraphs[1:]              # "Chapitre 2 Le retour" for "Chapitre 2": the heading says more
+    said, cut = "", 0
+    for k, line in enumerate(lines, 1):              # "Chapitre 1" for "Chapitre 1 : Le départ": a part of the title
+        said = f"{said} {_words(line)}".strip()
+        if not (_label_line(line) and heading_like(line) and wanted.startswith(said + " ")):
+            break
+        cut = k
+    return title, paragraphs[cut:]
+
+
+def _toc_labels(z: zipfile.ZipFile, manifest: list[dict], base: str) -> dict[str, list[tuple[str, str]]]:
+    """Map 'path of a file inside the epub' -> [(anchor, chapter title from the table of contents)], in order.
+    The anchor is "" for a link to the file itself: converted books often hold several chapters per file."""
     from bs4 import BeautifulSoup
 
-    labels: dict[str, str] = {}
+    labels: dict[str, list[tuple[str, str]]] = {}
 
     def add(toc_path: str, href: str, label: str) -> None:
-        href = unquote(href.split("#")[0])
+        href, _, anchor = href.partition("#")
+        href, label = unquote(href), _clean(label)
         if not href or not label:
             return
         path = posixpath.normpath(posixpath.join(posixpath.dirname(toc_path), href))
-        labels.setdefault(path, _clean(label))
+        entries = labels.setdefault(path, [])
+        anchor = unquote(anchor)
+        if all(a != anchor and _words(l) != _words(label) for a, l in entries):   # the file and its first anchor, named alike
+            entries.append((anchor, label))
 
     for item in manifest:  # EPUB 3 navigation document
         if "nav" in (item.get("properties") or "").split():
@@ -300,6 +516,7 @@ def read_epub(path: Path, min_chars: int = 500) -> Book:
         labels = _toc_labels(z, manifest, base)
 
         chapters: list[Chapter] = []
+        carried = ""                                 # a title with no text of its own ("Première partie"), said with the next one
         for ref in opf.findall(".//{*}spine/{*}itemref"):
             item = by_id.get(ref.get("idref"))
             if not item or "html" not in item.get("media-type", ""):
@@ -307,25 +524,63 @@ def read_epub(path: Path, min_chars: int = 500) -> Book:
             if "nav" in (item.get("properties") or "").split():
                 continue
             doc = posixpath.normpath(posixpath.join(base, unquote(item["href"])))
+            entries = labels.get(doc, [])
+            inside = [(a, label) for a, label in entries if a]
             try:
-                heading, paragraphs = _html_to_paragraphs(z.read(doc))
+                heading, paragraphs = _html_to_paragraphs(z.read(doc), [a for a, _ in inside])
             except KeyError:
                 continue
-            if not paragraphs:
-                continue
-            label = labels.get(doc)
-            # A file missing from the table of contents is the continuation
-            # of the previous chapter (publishers often split long chapters).
-            if labels and not label and chapters:
-                chapters[-1].paragraphs += paragraphs
-                continue
-            title = label or heading or f"Section {len(chapters) + 1}"
-            if _clean(paragraphs[0]).lower() == title.lower():
-                paragraphs = paragraphs[1:]   # the title is announced separately
-            chapters.append(Chapter(title, paragraphs))
+            whole = next((label for a, label in entries if not a), None)
+            marks = {int(p.strip(SPLIT)) for p in paragraphs if p.startswith(SPLIT) and p.endswith(SPLIT)}
+            if inside and not whole and 0 not in marks:
+                whole = inside[0][1]                 # the first anchor is gone: the file starts with that chapter
+            # Cut the file where the table of contents starts its chapters.
+            pieces: list[list] = [[whole, []]]
+            for p in paragraphs:
+                if p.startswith(SPLIT) and p.endswith(SPLIT):
+                    pieces.append([inside[int(p.strip(SPLIT))][1], []])
+                else:
+                    pieces[-1][1].append(p)
+            for k in range(1, len(pieces)):          # "CHAPITRE 2" above the anchored heading "Le retour"
+                prev = pieces[k - 1][1]
+                while prev and _label_line(prev[-1]) and len(prev) > 1:
+                    pieces[k][1].insert(0, prev.pop())
+            first = pieces[0][1]
+            if not pieces[0][0] and len(pieces) > 1 and first and sum(map(len, first)) < 400 and max(map(len, first)) < 200 \
+                    and (any(_label_line(l) for l in first) or re.match(r"\s*[«“\"]", first[0])) \
+                    and not re.search(r"[.!?…]$", first[-1]) or not pieces[0][0] and len(pieces) > 1 and first and all(_label_line(l) for l in first):
+                pieces[1][1][:0] = first             # a number line or an epigraph above the chapter's heading
+                pieces[0][1] = []
+            for i, (label, text) in enumerate(pieces):
+                while text and not re.search(r"\w", text[0]):
+                    text = text[1:]                  # a scene break before the title is only spacing
+                if not label:
+                    if not text:
+                        continue
+                    # A file missing from the table of contents is the continuation of the previous
+                    # chapter (publishers often split long chapters), unless that one is a page
+                    # outside the story or only a title is waiting for its text.
+                    if labels and chapters and not carried and not FRONT_MATTER.match(_title_key(chapters[-1].title)):
+                        chapters[-1].paragraphs += text
+                        continue
+                title = label or (heading if i == 0 and not inside else None)
+                named = bool(title)
+                title, text = _strip_title(title, text) if title else (f"Section {len(chapters) + 1}", text)
+                while text and not re.search(r"\w", text[0]):
+                    text = text[1:]
+                if not text:
+                    # "Première partie", or "Chapitre 3" above a picture: said with the text that follows.
+                    # A cover, a map or another picture page in the contents is not.
+                    if named and (re.search(rf"\b(?:{_PARTS})\b", title, re.I) or roman(title.strip(" .")) is not None):
+                        carried = _title_lines([carried, title]) if carried else title
+                    continue
+                if carried:
+                    joined = carried if not named or _words(title) in _words(carried) else _title_lines([carried, title])
+                    title, named, carried = joined, True, ""
+                chapters.append(Chapter(title, text, named))
 
     _drop_page_numbers(chapters)
-    chapters = [c for c in chapters if c.chars >= min_chars]
+    chapters = keep_chapters(chapters, min_chars)
     return Book(meta("title", path.stem), meta("creator", ""), meta("language", "en").lower(), chapters, cover, cover_ext)
 
 
@@ -771,7 +1026,7 @@ def _read_pdf(path: Path, min_chars: int) -> Book:
         found.append((title, paragraphs, first, last))
         if sum(1 for title, *_ in found if title) >= 2:
             for title, paragraphs, first, last in found:
-                chapters.append(Chapter(title or f"Pages {first + 1}–{last + 1}", paragraphs))
+                chapters.append(Chapter(title or f"Pages {first + 1}–{last + 1}", paragraphs, bool(title)))
         else:
             # No chapters to be found: parts of about twenty minutes, cut between paragraphs.
             part: list[str] = []
@@ -780,10 +1035,13 @@ def _read_pdf(path: Path, min_chars: int) -> Book:
                 first = page if first is None else first
                 part.append(text)
                 if sum(len(p) for p in part) >= 18_000:
-                    chapters.append(Chapter(f"Pages {first + 1}–{end + 1}", part))
+                    chapters.append(Chapter(f"Pages {first + 1}–{end + 1}", part, False))
                     part, first = [], None
-            if part:
-                chapters.append(Chapter(f"Pages {(first or 0) + 1}–{ends[-1] + 1}", part))
+            if part and chapters and sum(len(p) for p in part) < 6000:   # the last pages: the end of the last part
+                chapters[-1].paragraphs += part
+                chapters[-1].title = re.sub(r"–\d+$", f"–{ends[-1] + 1}", chapters[-1].title)
+            elif part:
+                chapters.append(Chapter(f"Pages {(first or 0) + 1}–{ends[-1] + 1}", part, False))
 
     meta = pdf.get_metadata_dict()
     title = _clean(meta.get("Title") or "")
@@ -800,7 +1058,7 @@ def _read_pdf(path: Path, min_chars: int) -> Book:
     pdf.close()
     language = guess_language(" ".join(text for _, _, text, _ in blocks))
     _drop_page_numbers(chapters)                     # one the running heads missed: printed inside the text, or on few pages
-    chapters = [c for c in chapters if c.chars >= min_chars]
+    chapters = keep_chapters(chapters, min_chars)
     return Book(title, author, language, chapters, cover, ".jpg" if cover else "")
 
 
@@ -817,7 +1075,7 @@ _TENS = {20: "vingt", 30: "trente", 40: "quarante", 50: "cinquante", 60: "soixan
 
 
 def fr_number(n: int) -> str:
-    """A whole number from 0 to 9999 in French words."""
+    """A whole number in French words."""
     if n < 20:
         return _UNITS[n]
     if n < 100:
@@ -831,16 +1089,21 @@ def fr_number(n: int) -> str:
         hundreds, rest = divmod(n, 100)
         head = "cent" if hundreds == 1 else f"{_UNITS[hundreds]} cent"
         return head + ("s" if hundreds > 1 and rest == 0 else "") + (f" {fr_number(rest)}" if rest else "")
-    thousands, rest = divmod(n, 1000)
-    head = "mille" if thousands == 1 else f"{fr_number(thousands)} mille"
-    return head + (f" {fr_number(rest)}" if rest else "")
+    if n < 1_000_000:
+        thousands, rest = divmod(n, 1000)
+        head = "mille" if thousands == 1 else re.sub(r"(cent|vingt)s$", r"\1", fr_number(thousands)) + " mille"   # quatre-vingt mille
+        return head + (f" {fr_number(rest)}" if rest else "")
+    for size, word in ((10**9, "milliard"), (10**6, "million")):
+        if n >= size:
+            big, rest = divmod(n, size)
+            return f"{fr_number(big)} {word}{'s' if big > 1 else ''}" + (f" {fr_number(rest)}" if rest else "")
 
 
 def fr_ordinal(n: int, feminine: bool = False) -> str:
     if n == 1:
         return "première" if feminine else "premier"
     word = fr_number(n)
-    if word.endswith("s") and n in (80,) or word.endswith("cents"):
+    if word.endswith(("vingts", "cents")):
         word = word[:-1]
     if word.endswith("e"):
         word = word[:-1]
@@ -865,7 +1128,26 @@ _FR_WORDS = [(r"\bMM\.", "Messieurs"), (r"\bMmes\b\.?", "Mesdames"), (r"\bMme\b\
              (r"\bMlle\b\.?", "Mademoiselle"), (r"\bM\.(?=\s+(?:[A-ZÀ-Ý]|(?:de|du|des|le|la|les|van|von)\b|[dl]['’]))", "Monsieur"), (r"\bDr\b\.?(?=\s+[A-ZÀ-Ý])", "Docteur"),
              (r"\bPr\b\.?(?=\s+[A-ZÀ-Ý])", "Professeur"), (r"\bMgr\b\.?", "Monseigneur"), (r"\bSte\b\.?(?=[\s-]+[A-ZÀ-Ý])", "Sainte"),
              (r"\bSt\b\.?(?=[\s-]+[A-ZÀ-Ý])", "Saint"), (r"\b[Nn]°\s*", "numéro "), (r"\bcf\.", "voir"), (r"\bp\.\s*(?=\d)", "page "),
-             (r"\bav\. J\.-C\.", "avant Jésus-Christ"), (r"\bapr\. J\.-C\.", "après Jésus-Christ"), (r"\bc\.-à-d\.", "c'est-à-dire")]
+             (r"\bav\. J\.-C\.(?=\s+[A-ZÀ-Ý«—–]|\s*$)", "avant Jésus-Christ."), (r"\bapr\. J\.-C\.(?=\s+[A-ZÀ-Ý«—–]|\s*$)", "après Jésus-Christ."),
+             (r"\bav\. J\.-C\.", "avant Jésus-Christ"), (r"\bapr\. J\.-C\.", "après Jésus-Christ"), (r"\bc\.-à-d\.", "c'est-à-dire"),
+             (r"\bvol\.\s*(?=\d|[IVX]+\b)", "volume "),
+             (r"\bchap\.\s*(?=\d|[IVX]+\b)", "chapitre "), (r"\bfig\.\s*(?=\d)", "figure "),
+             (r"\bart\.\s*(?=\d)", "article "), (r"\benv\.\s*(?=\d)", "environ ")]
+# Units after a number: (written, singular, plural). Below two it is singular: "1,5 kilomètre".
+_FR_UNITS = [("km/h", "kilomètre à l'heure", "kilomètres à l'heure"), ("%", "pour cent", "pour cent"),
+             ("km²", "kilomètre carré", "kilomètres carrés"), ("m²", "mètre carré", "mètres carrés"),
+             ("cm²", "centimètre carré", "centimètres carrés"), ("m³", "mètre cube", "mètres cubes"),
+             ("cm³", "centimètre cube", "centimètres cubes"),
+             ("€", "euro", "euros"), ("$", "dollar", "dollars"), ("£", "livre", "livres"), ("°C", "degré", "degrés"),
+             ("°", "degré", "degrés"), ("km", "kilomètre", "kilomètres"), ("cm", "centimètre", "centimètres"),
+             ("mm", "millimètre", "millimètres"), ("m", "mètre", "mètres"), ("kg", "kilo", "kilos"), ("g", "gramme", "grammes"),
+             ("ha", "hectare", "hectares"), ("cl", "centilitre", "centilitres"), ("ml", "millilitre", "millilitres"),
+             ("l", "litre", "litres"), ("L", "litre", "litres"), ("min", "minute", "minutes")]
+# Kings and popes who had a fifth or a tenth: "Charles V", "Pie X". Not "Jean X", who is someone unnamed.
+_RULERS = {"V": "Charles|Louis|Henri|Philippe|Jean|Pie|Paul|Grégoire|Clément|Léon|Sixte|Urbain|Boniface|Innocent|Nicolas|"
+                "Martin|Alexandre|Édouard|Guillaume|Ferdinand|Alphonse|Frédéric|Christian|Gustave|George|Georges|Constantin",
+           "X": "Charles|Louis|Pie|Léon|Grégoire|Clément|Benoît|Innocent|Boniface|Urbain|Alphonse|Christian|Étienne"}
+_FR_UNIT = "|".join(re.escape(u) for u, *_ in sorted(_FR_UNITS, key=lambda u: -len(u[0])) if u != "°")
 _EN_WORDS = [(r"\b(Mr|Mrs|Ms|Dr|St|Jr|Sr|vs)\.", r"\1"), (r"\be\.g\.,?", "for example,"), (r"\bi\.e\.,?", "that is,")]
 _PARTS = r"chapitre|livre|partie|tome|acte|scène|volume|chant|chapter|book|part|act|scene"
 
@@ -874,11 +1156,11 @@ def prepare_text(text: str, language: str = "fr") -> str:
     """Rewrite nothing: only spell out what a narrator would say differently from what is printed."""
     french, english = language.startswith("fr"), language.startswith("en")
     text = re.sub(r"(?<=[\w»”\"'.,;:!?])\s?\[\d+\]", "", text)          # [12] footnote calls
-    text = re.sub(r"(?<=[^\W\d])[¹²³⁴⁵⁶⁷⁸⁹⁰]+|(?<=\w)\*+", "", text)       # word¹, word*
+    text = re.sub(r"(?<![\d\s]m)(?<![\d\s]km)(?<![\d\s]cm)(?<=[^\W\d])[¹²³⁴⁵⁶⁷⁸⁹⁰]+|(?<=\w)\*+", "", text)   # word¹, word*, not 2 m²
     text = text.replace("...", "…")
     if len(text) < 120 and re.search(r"[A-ZÀ-Ý]{2}", text) and not re.search(r"[a-zà-ÿ]", text):
         # A line in capitals is a heading, not an acronym to spell out. Roman numerals keep their capitals.
-        text = " ".join(w if roman(w.strip(".,:;")) and len(w.strip(".,:;")) > 1 or w in ("I", "V", "X") else w.lower()
+        text = " ".join(w if re.fullmatch(r"[IVXL]{2,}", w.strip(".,:;")) and roman(w.strip(".,:;")) or w in ("I", "V", "X") else w.lower()
                         for w in text.split())
         text = text[:1].upper() + text[1:]
 
@@ -906,26 +1188,94 @@ def prepare_text(text: str, language: str = "fr") -> str:
             n = roman(m.group(2))
             return f"{m.group(1)} {fr_number(n)}" if n else m.group(0)
         text = re.sub(r"\b([A-ZÀ-Ý][a-zà-ÿ]+(?:-[A-ZÀ-Ý][a-zà-ÿ]+)?)\s+((?=[IVX]{2,})(?:X{0,3})(?:IX|IV|V?I{0,3}))\b", regnal, text)
-        text = re.sub(r"\b(\d{1,2})\s?h\s?(\d{2})\b", r"\1 heures \2", text)          # 7 h 12
+        text = re.sub(r"\b(\d{1,2})\s?h\s?(\d{2})(?:\s?min\b|\s?mn\b|\s?m\b(?!['’]))?", r"\1 heures \2", text)   # 7 h 12, 2 h 30 m
         text = re.sub(r"\b(\d{1,2})\s?h\b(?!')", r"\1 heures", text)                    # 7 h
         text = re.sub(r"\b1 heures\b", "1 heure", text)
         text = re.sub(r"\b1(?:er|ᵉʳ)\b", "premier", text)
         text = re.sub(r"\b1(?:re|ère)\b", "première", text)
         text = re.sub(r"\b(\d{1,3})(?:e|ème|ᵉ)\b", lambda m: fr_ordinal(int(m.group(1))), text)
+        # IIIe République, IIe Empire (one letter only for V and X: "Ce", "De", "Le" are words)
+        text = re.sub(r"\b((?=[IVX])[IVXLC]{2,6}|V|X)(?:e|ème|ᵉ)\b", lambda m: fr_ordinal(roman(m.group(1))) if roman(m.group(1)) else m.group(0), text)
+        # Charles V, Pie X: a king or a pope, but not an initial ("Pierre V. Martin")
+        for numeral, names in _RULERS.items():
+            text = re.sub(rf"\b({names})\s+({numeral})\b(?!\.\s*[A-ZÀ-Ý])(?![-'’])",
+                          lambda m: f"{m.group(1)} {fr_number(roman(m.group(2)))}", text)
         text = re.sub(r"\betc\.(?=\s+[A-ZÀ-Ý«—–]|\s*$)", "et cetera.", text)
         text = re.sub(r"\betc\.", "et cetera", text)
         for pattern, word in _FR_WORDS:
             text = re.sub(pattern, word, text)
+        text = re.sub(r"\bMe\b\.?(?=\s+[A-ZÀ-Ý][a-zà-ÿ])", _maitre, text)
+        text = _fr_numbers(text)                     # after "env." and "p.", which want a digit after them
     elif english:
         text = re.sub(r"\betc\.(?=\s+[A-Z“\"]|\s*$)", "et cetera.", text)
         text = re.sub(r"\betc\.", "et cetera", text)
         for pattern, word in _EN_WORDS:
             text = re.sub(pattern, word, text)
+        text = re.sub(r"(?<=\d)\s?%", " percent", text)
 
     text = re.sub(r"^\s*[—–-]\s+", "", text)                               # a line of dialogue: the dash is not said
     text = re.sub(r"\s+[—–]\s+|\s+-\s+", ", ", text)                       # a dash inside a sentence is a breath
     text = re.sub(r",\s*([,.;:!?…])", r"\1", text)
+    text = re.sub(r"([.!?…](?:\s?[»”\"’'])?)\s*,", r"\1", text)                  # « Non. », Pourquoi: the sentence has ended
     return re.sub(r"\s+", " ", text).strip()
+
+
+def _fr_decimal(whole: str, decimals: str = "") -> str:
+    said = fr_number(int(whole))
+    if decimals:                                     # 0,05: zéro virgule zéro cinq
+        zeros = len(decimals) - len(decimals.lstrip("0"))
+        said += " virgule" + " zéro" * zeros + (f" {fr_number(int(decimals))}" if decimals.strip("0") else "")
+    return said
+
+
+def _maitre(m) -> str:
+    """Me Dupont is Maître Dupont, but not "Love Me Tender" or "Me Too"."""
+    before = m.string[:m.start()].rstrip().split()[-1:]
+    after = m.string[m.end():].split()[:1]
+    words = m.string[m.end():].split()
+    if not before and not (len(words) > 1 and words[1][:1].islower()):
+        return m.group(0)                            # "Me Voici", a title; but "Me Dupont plaida"
+    if before and before[0][:1].isupper() or after and after[0].strip(",.;:!?") in ("Too", "Tender", "Up", "Down", "Out", "Again", "Back", "Now", "Home"):
+        return m.group(0)
+    return "Maître"
+
+
+class _Unit:
+    """A match with its unit put back: "30°" is degrees only at the end of a phrase ("1° les hommes" is a list)."""
+    def __init__(self, m, unit):
+        self.m, self.unit = m, unit
+
+    def group(self, i):
+        return self.unit if i == 3 else self.m.group(i)
+
+
+def _fr_numbers(text: str) -> str:
+    """3 000, 1,5 kg, 25 %, 10 000 € in words: a voice reads "3 000" as three, then zero zero zero."""
+    grouped = r"[1-9]\d{0,2}(?:[ \u00a0\u202f]\d{3})+"   # 3 000; not a phone number "06 123 456"
+    number = rf"(?<![\d,.])(?<!\d[ \u00a0\u202f])({grouped}|\d+)(?:,(\d+))?(?![\d,]\d)(?![ \u00a0\u202f]\d)"
+
+    def with_unit(m):
+        whole, decimals, unit = re.sub(r"\D", "", m.group(1)), m.group(2) or "", m.group(3)
+        _, one, many = next(u for u in _FR_UNITS if u[0] == unit)
+        value = int(whole) + (int(decimals) / 10 ** len(decimals) if decimals else 0)
+        if unit in "€$£" and decimals and len(decimals) <= 2:       # 3,50 €: trois euros cinquante
+            return f"{fr_number(int(whole))} {one if int(whole) < 2 else many} {fr_number(int(decimals.ljust(2, '0')))}"
+        said = _fr_decimal(whole, decimals)
+        word = one if value < 2 else many
+        if not decimals and re.search(r"(?:million|milliard)s?$", said) and unit != "%":   # un million d'euros
+            return f"{said} {'d’' if word[0] in 'aeéiouh' else 'de '}{word}".replace("d’", "d'")
+        return f"{said} {word}"
+    text = re.sub(rf"(?<![\w\d])[-−](?=\d[\d \u00a0\u202f,]*\s?(?:{_FR_UNIT}|°))", "moins ", text)   # -5 °C
+    # a letter alone is a unit only before a space or a stop: "2 m de haut", not "2 m'ont vu"
+    text = re.sub(number + rf"\s?({_FR_UNIT})(?![\w/'’²³])(?!(?<=[^\W\d_])[^\s.,;:!?…)»])", with_unit, text)
+    text = re.sub(number + r"\s?°(?![\w'’])(?=\s*(?:[.,;:!?…)»]|$))", lambda m: with_unit(_Unit(m, "°")), text)
+    def grouped_number(m):
+        whole = re.sub(r"\D", "", m.group(1))
+        if not m.group(2) and whole.endswith("1") and not whole.endswith("11"):
+            return whole                             # 1 001 nuits: "mille et une", which only the noun tells
+        return _fr_decimal(whole, m.group(2) or "")
+    # a decimal alone stays as written: "Jean 3,16" is a verse
+    return re.sub(rf"(?<![\d,.])(?<!\d[ \u00a0\u202f])({grouped})(?:,(\d+))?(?![\d,]\d)", grouped_number, text)
 
 
 def split_paragraph(text: str, max_chars: int = MAX_CHARS) -> list[str]:
@@ -1185,17 +1535,39 @@ def build_script(chapter: Chapter, read_title: bool, language: str = "fr", plain
     """The chapter as a list of (passage to read, silence after it)."""
     say = (lambda t: t) if plain else (lambda t: prepare_text(t, language))
     script: list[tuple[str, float]] = []
-    if read_title:
-        script.append((say(chapter.title).rstrip(".") + ".", PAUSE_TITLE))
+    if read_title and chapter.named:
+        title = say(spoken_title(chapter.title, language) if not plain else chapter.title).strip()
+        if re.search(r"\w", title):
+            script.append((title if re.search(r"[.!?…]$", title) else title.rstrip(".:;,—–- ") + ".", PAUSE_TITLE))
     for paragraph in chapter.paragraphs:
         if not re.search(r"\w", paragraph):          # "* * *": a scene break is a longer silence, not words
             if script:
                 script[-1] = (script[-1][0], max(script[-1][1], PAUSE_SCENE))
             continue
-        chunks = [c for c in split_paragraph(say(paragraph), max_chars) if re.search(r"\w", c)]
-        for i, chunk in enumerate(chunks):
-            script.append((chunk, PAUSE_PARAGRAPH if i == len(chunks) - 1 else PAUSE_SENTENCE))
+        # "— Viens ! cria-t-il. — Jamais." : another character speaks, a pause as between paragraphs
+        for line in ([paragraph] if plain else re.split(DIALOGUE_TURN, paragraph)):
+            chunks = [c for c in split_paragraph(say(line), max_chars) if re.search(r"\w", c)]
+            for i, chunk in enumerate(chunks):
+                script.append((chunk, PAUSE_PARAGRAPH if i == len(chunks) - 1 else PAUSE_SENTENCE))
+    if script:                                       # the chapter ends: a longer silence before the next one
+        script[-1] = (script[-1][0], max(script[-1][1], PAUSE_CHAPTER))
     return script
+
+
+# A dash after the end of a sentence, before a capital: the next character speaks.
+DIALOGUE_TURN = re.compile(r"(?<=[.!?…»”])\s+[—–]\s+(?=[«“\"A-ZÀ-Ý¡¿])")
+
+
+def spoken_title(title: str, language: str = "fr") -> str:
+    """A title that is only a number in roman figures ("II") is said as a number."""
+    def say(part: str) -> str:
+        bare = part.strip().strip(".:")
+        n = roman(bare) if re.fullmatch(r"[IVXL]{2,}|[IVX]", bare) else None    # not "DIX", "C" or "M."
+        if n is None:
+            return part
+        word = (fr_number(n) if language.startswith("fr") else str(n)).capitalize()
+        return part.replace(bare, word, 1)
+    return ". ".join(say(part) for part in title.split(". "))     # "Première partie. I"
 
 
 def script_chars(script: list[tuple[str, float]]) -> int:
@@ -1647,14 +2019,57 @@ def synth_key(args, language: str) -> tuple:
     return (model, language.split("-")[0], args.speed, args.lang_code)    # the voice is not part of it: it can change
 
 
-FRONT_MATTER = re.compile(r"^(copyright|pr[ée]sentation|du m[êe]me auteur|table( des mati[èe]res)?|sommaire|d[ée]dicace|"
-                          r"remerciements|mentions l[ée]gales|couverture|identit[ée]|title page|cover|contents|table of contents|"
-                          r"also by.*|about the author|dedication|acknowledg(e)?ments)$", re.I)
+FRONT_MATTER = re.compile(r"^(copyright|page de copyright|pr[ée]sentation|(ouvrages |livres )?du m[êe]me auteur|des m[êe]mes auteurs|"
+                          r"chez le m[êe]me [ée]diteur|dans la m[êe]me collection|table( des mati[èe]res)?|sommaire|d[ée]dicace|"
+                          r"[ée]pigraphe|exergue|remerciements|mentions l[ée]gales|(premi[èe]re |quatri[èe]me |4e )?(de )?couverture|"
+                          r"identit[ée]|page de titre|titre|faux[- ]titre|[àa] propos (de l['’]auteur|du livre|de ce livre|de l['’][ée]diteur)|"
+                          r"l['’]auteur|biographie( de l['’]auteur)?|cr[ée]dits?|colophon|isbn|"
+                          r"title page|half title|cover|back cover|contents|table of contents|also by.*|other books by.*|praise for.*|"
+                          r"about the (author|publisher|book)|dedication|epigraph|acknowledg(e)?ments|copyright page|credits)$", re.I)
+# Pages at the back of the book, which can be long: they are never part of the story.
+BACK_MATTER = re.compile(r"^(achev[ée] d['’]imprimer|achev[ée] de num[ée]riser|num[ée]risation|d[ée]p[ôo]t l[ée]gal|"
+                         r"notes?( et r[ée]f[ée]rences)?|notes de fin|bibliographie|glossaire|lexique|index|"
+                         r"r[ée]sum[ée]|quatri[èe]me de couverture|note de l['’][ée]diteur|"
+                         r"endnotes|bibliography|glossary|references|r[ée]f[ée]rences|sources|"
+                         r"dans la m[êe]me s[ée]rie|du m[êe]me auteur.*)$", re.I)
+PUBLISHER = re.compile(r"ISBN|d[ée]p[ôo]t l[ée]gal|©|tous droits (de .{0,40})?r[ée]serv[ée]s|all rights reserved", re.I)
+
+
+def _title_key(title: str) -> str:
+    return re.sub(r"[\s.:;]+$", "", title.strip())
 
 
 def is_front_matter(chapter: Chapter) -> bool:
-    """Short pages nobody wants read aloud: copyright, table of contents, other titles..."""
-    return chapter.chars < 4500 and bool(FRONT_MATTER.match(chapter.title.strip()))
+    """Pages nobody wants read aloud: copyright, table of contents, other titles, notes, index..."""
+    title = _title_key(chapter.title)
+    return bool(BACK_MATTER.match(title)) or chapter.chars < 4500 and bool(FRONT_MATTER.match(title))
+
+
+def keep_chapters(chapters: list[Chapter], min_chars: int) -> list[Chapter]:
+    """Leave out the short pages before the book starts and after it ends (cover, title page,
+    copyright), but never a short chapter of the story itself: a prologue, a letter, an epilogue."""
+    def words(c: Chapter) -> bool:
+        return bool(re.search(r"[^\W\d_]", "".join(c.paragraphs)))
+    long = [i for i, c in enumerate(chapters) if c.chars >= min_chars]
+    if not long:                                     # poems, short stories: every piece is short, but not the book
+        kept = [c for c in chapters if words(c) and not is_front_matter(c) and not PUBLISHER.search(" ".join(c.paragraphs))]
+        return kept if sum(c.chars for c in kept) >= min_chars else []
+    first, last = long[0], long[-1]
+    return [c for i, c in enumerate(chapters)
+            if c.chars >= min_chars or c.chars and words(c)
+            and (first < i < last or c.named and c.chars >= min(150, min_chars) and not is_front_matter(c)
+                 and not PUBLISHER.search(" ".join(c.paragraphs)))]
+
+
+def outside_story(chapters: list[Chapter]) -> set[int]:
+    """The numbers (from 1) of the pages before the story starts and after it ends that nobody
+    wants read aloud: copyright, contents, notes, index... A chapter in the middle of the book
+    is part of the story, whatever its title."""
+    extra = [is_front_matter(c) for c in chapters]
+    story = [i for i, e in enumerate(extra) if not e]
+    if not story:
+        return set()
+    return {i + 1 for i, e in enumerate(extra) if e and (i < story[0] or i > story[-1])}
 
 
 def default_out(book: Book) -> Path:
@@ -2274,6 +2689,13 @@ def main(argv: list[str] | None = None) -> int:
         selection = parse_selection(args.chapters, len(book.chapters))
     except ValueError:
         sys.exit(f'--chapters "{args.chapters}" is not a list of chapters: write numbers and ranges, e.g. "1-3,7".')
+    if not args.chapters:                            # as the web page does: copyright, notes, index... are not read
+        extra = outside_story(book.chapters)
+        story = [n for n in selection if n not in extra]
+        if story and len(story) < len(selection):
+            print("Not read (use --chapters to choose): "
+                  + ", ".join(book.chapters[n - 1].title for n in selection if n not in story))
+            selection = story
     language = (args.lang or book.language or "en").lower()
     total_chars = sum(book.chapters[n - 1].chars for n in selection)
     print(f"{book.title}" + (f", {book.author}" if book.author else "") + f"  [{language}]")
@@ -3272,7 +3694,9 @@ def serve_ui(args, port: int = 8765, open_browser: bool = True) -> int:
         tmp.write_text(json.dumps(items, indent=1))
         tmp.replace(QUEUE_FILE)
 
-    def files_done(out: Path, chapters: list[int]) -> list[int]:
+    def files_done(out: Path, chapters: list[int], book: Book | None = None) -> list[int]:
+        if book is not None:                         # number and title: a book cut differently is not mistaken for done
+            return [n for n in chapters if chapter_target(out, n, book.chapters[n - 1], "m4a").exists()]
         return [n for n in chapters if out.exists() and next(iter(out.glob(f"{n:02d} - *.m4a")), None)]
 
     def options(job: dict):
@@ -3378,7 +3802,7 @@ def serve_ui(args, port: int = 8765, open_browser: bool = True) -> int:
                             "samples": sorted(set(voice_samples()) | set(_published)), "sampling": state.sampling if state.running else "",
                             "sample_errors": state.sample_errors, "my_voices": my_voices(),
                             "boot": boot, "kind": book_kind(), "title": state.title, "book_id": state.book_id if state.kind.startswith("Book") else "",
-                            "book_done": files_done(session["out"], list(range(1, len(book.chapters) + 1))) if book else []})
+                            "book_done": files_done(session["out"], list(range(1, len(book.chapters) + 1)), book) if book else []})
             elif url.path == "/cover":                # the cover of the book being set up, or of a queued one
                 wanted = parse_qs(url.query).get("id", [""])[0]
                 data, kind = b"", "image/jpeg"
@@ -3435,12 +3859,13 @@ def serve_ui(args, port: int = 8765, open_browser: bool = True) -> int:
                         session.update(drafts[draft_id])
                         state.preview, state.results = "", []
                     everything = list(range(1, len(book.chapters) + 1))
-                    done = files_done(drafts[draft_id]["out"], everything)
+                    done = files_done(drafts[draft_id]["out"], everything, book)
+                    extra = outside_story(book.chapters)
                     self.reply({"id": draft_id, "title": book.title, "author": book.author, "language": (args.lang or book.language or "en").lower(),
                                 "out": str(drafts[draft_id]["out"]).replace(str(Path.home()), "~"),
                                 "catalog": catalog(), "cover": bool(book.cover),
                                 "chapters": [{"n": n, "title": c.title, "minutes": round(c.chars / 900), "done": n in done,
-                                              "skip": is_front_matter(c)}
+                                              "skip": n in extra}
                                              for n, c in enumerate(book.chapters, 1)]})
                 elif self.path == "/compare":
                     if state.running:

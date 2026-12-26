@@ -99,8 +99,12 @@ The book is read as written. A few things are said the way a narrator would say 
 - Abbreviations: "M." becomes "Monsieur", "Mme" becomes "Madame", "etc." becomes "et cetera".
 - Roman numerals and ordinals: "Chapitre XII", "Louis XIV", "XIXe siècle", "1er", "3e".
 - Clock times: "7 h 12".
-- Dialogue dashes are not pronounced, and a dash inside a sentence becomes a short breath.
-- A scene break ("* * *") becomes a longer silence. Footnote marks are skipped.
+- Numbers with units and large numbers: "3 000", "25 %", "12 km", "1,5 kg", "10 000 €", "IIIe République", "Me", "vol.".
+- Dialogue dashes are not pronounced, each new speaker gets the pause of a new paragraph, and a dash inside a sentence becomes a short breath.
+- A scene break ("* * *", a rule, a blank line) becomes a longer silence, and the end of a chapter a longer one still.
+- Footnotes are skipped: the number in the text and the note itself.
+- A chapter's heading is not read again after its title, even when the table of contents words it a little differently. A title made up by book2audio ("Section 3", "Pages 12–45") is not read, and a part title with no text of its own ("Première partie") is said with the first chapter.
+- Short chapters inside the book (a letter, a prologue) are kept. Pages outside the story (copyright, notes, index, "About the author", "Du même auteur"...) are left unticked on the page, and left out on the command line unless `--chapters` names them.
 - The printed book's page numbers are skipped, and a sentence that a page cut in two is read in one go.
 - Every passage is brought to the same loudness, so the voice does not drop from one passage to the next.
 

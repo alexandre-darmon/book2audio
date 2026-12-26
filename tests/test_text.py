@@ -80,7 +80,7 @@ def test_french_abbreviations():
     assert fr("des pommes etc. et des poires") == "des pommes et cetera et des poires"
     assert fr("cf. le texte, c.-à-d. ceci") == "voir le texte, c'est-à-dire ceci"
     assert fr("voir p. 12, le N° 5") == "voir page 12, le numéro 5"
-    assert fr("Au Ve siècle av. J.-C.") == "Au cinquième siècle avant Jésus-Christ"
+    assert fr("Au Ve siècle av. J.-C.") == "Au cinquième siècle avant Jésus-Christ."   # the period also ends the sentence
 
 
 def test_centuries_kings_and_parts_become_words():
@@ -92,8 +92,12 @@ def test_centuries_kings_and_parts_become_words():
 
 
 def test_a_lone_capital_letter_is_not_taken_for_a_king():
-    # "Charles V" is ambiguous with an initial: only numerals of two letters or more are read
-    assert fr("Henri IV et Charles V") == "Henri quatre et Charles V"
+    # V and X alone are read only after a king's or a pope's name, and never as an initial
+    assert fr("Henri IV et Charles V") == "Henri quatre et Charles cinq"
+    assert fr("Pie X était là") == "Pie dix était là"
+    assert fr("Charles V. Martin vint") == "Charles V. Martin vint"
+    assert fr("Malcolm X parla") == "Malcolm X parla"
+    assert fr("Paul V") == "Paul cinq"
 
 
 def test_french_ordinals_in_digits():
@@ -226,7 +230,7 @@ def test_build_script_reads_the_title_then_the_paragraphs():
     chapter = b.Chapter("CHAPITRE IV.", ["M. Dupont arriva.", "— Oui, dit-il."])
     assert b.build_script(chapter, True) == [("Chapitre quatre.", b.PAUSE_TITLE),
                                             ("Monsieur Dupont arriva.", b.PAUSE_PARAGRAPH),
-                                            ("Oui, dit-il.", b.PAUSE_PARAGRAPH)]
+                                            ("Oui, dit-il.", b.PAUSE_CHAPTER)]
     assert b.build_script(chapter, False)[0] == ("Monsieur Dupont arriva.", b.PAUSE_PARAGRAPH)
 
 
@@ -234,29 +238,29 @@ def test_build_script_scene_break_is_a_longer_silence_not_words():
     chapter = b.Chapter("Titre", ["Avant.", "* * *", "Après.", "⁂", "Fin."])
     script = b.build_script(chapter, False)
     assert [t for t, _ in script] == ["Avant.", "Après.", "Fin."]
-    assert [p for _, p in script] == [b.PAUSE_SCENE, b.PAUSE_SCENE, b.PAUSE_PARAGRAPH]
+    assert [p for _, p in script] == [b.PAUSE_SCENE, b.PAUSE_SCENE, b.PAUSE_CHAPTER]
     # a scene break at the very start has nothing before it to lengthen, and is not said
-    assert b.build_script(b.Chapter("T", ["* * *", "Bonjour."]), False) == [("Bonjour.", b.PAUSE_PARAGRAPH)]
+    assert b.build_script(b.Chapter("T", ["* * *", "Bonjour."]), False) == [("Bonjour.", b.PAUSE_CHAPTER)]
 
 
 def test_build_script_short_pause_inside_a_paragraph_long_one_after():
     paragraph = " ".join(f"Phrase numéro {i} assez longue pour remplir." for i in range(30))
     script = b.build_script(b.Chapter("T", [paragraph]), False, max_chars=100)
     assert len(script) > 2
-    assert all(p == b.PAUSE_SENTENCE for _, p in script[:-1]) and script[-1][1] == b.PAUSE_PARAGRAPH
+    assert all(p == b.PAUSE_SENTENCE for _, p in script[:-1]) and script[-1][1] == b.PAUSE_CHAPTER
     assert all(len(t) <= 100 for t, _ in script)
 
 
 def test_build_script_plain_mode_reads_the_text_as_printed():
     chapter = b.Chapter("CHAPITRE IV", ["M. Dupont, au XIXe siècle."])
     assert b.build_script(chapter, True, plain=True) == [("CHAPITRE IV.", b.PAUSE_TITLE),
-                                                         ("M. Dupont, au XIXe siècle.", b.PAUSE_PARAGRAPH)]
+                                                         ("M. Dupont, au XIXe siècle.", b.PAUSE_CHAPTER)]
 
 
 def test_build_script_uses_the_book_language():
     chapter = b.Chapter("Chapter II", ["Mr. Smith arrived at 7 h."])
     assert b.build_script(chapter, True, "en") == [("Chapter 2.", b.PAUSE_TITLE),
-                                                   ("Mr Smith arrived at 7 h.", b.PAUSE_PARAGRAPH)]
+                                                   ("Mr Smith arrived at 7 h.", b.PAUSE_CHAPTER)]
 
 
 def test_build_script_never_sends_a_passage_without_words():
