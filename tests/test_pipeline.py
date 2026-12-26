@@ -736,9 +736,9 @@ def test_a_passage_the_voice_cannot_read_does_not_stop_the_chapter(tmp_path, san
 
 def test_a_voice_that_reads_nothing_stops_the_book(tmp_path):
     script = script_of()
-    with pytest.raises(RuntimeError, match="3 passages in a row"):
+    with pytest.raises(b.ReadingError, match="3 passages in a row"):
         b.render_chapter(PickyVoice(bad=("",)), script, tmp_path / "ch.pcm")
-    with pytest.raises(RuntimeError, match="in a row"):            # a short chapter where nothing at all could be read
+    with pytest.raises(b.ReadingError, match="in a row"):            # a short chapter where nothing at all could be read
         b.render_chapter(PickyVoice(bad=("",)), script[:1], tmp_path / "short.pcm")
 
 
@@ -760,7 +760,7 @@ def test_a_failing_book_still_gets_the_chapters_already_read(tmp_path, voices, s
                 raise ValueError("the voice is broken")
             return super().say(text)
     monkeypatch.setattr(b, "make_synth", lambda args, language: Broken())
-    with pytest.raises(RuntimeError, match="in a row"):
+    with pytest.raises(b.ReadingError, match="in a row"):
         b.run_book(book, [1, 2, 3], "fr", make_args(), out)
     assert (out / "01 - Le départ.m4a").exists()
     assert [m["title"] for m in m4b_chapters(out / "Le Livre.m4b")] == ["Le départ"]
@@ -856,13 +856,123 @@ def test_a_voice_process_that_stopped_is_started_again(tmp_path, sandbox):
         w.close()
 
 
-def test_a_voice_process_that_hangs_is_given_up_on(tmp_path, monkeypatch):
+def test_a_voice_process_that_hangs_is_given_up_on(tmp_path, monkeypatch, sandbox):
     monkeypatch.setattr(b, "WORKER_TIMEOUT", 1)
     w = worker(tmp_path, "x")
     try:
         started = time.monotonic()
-        audio = b.say_safely(w, "hang")             # hangs, is stopped after its time, then read by a new process
-        assert time.monotonic() - started < 20
-        assert list(audio) == pytest.approx([.1, .2, .3, .4])
+        assert b.say_safely(w, "hang") is None        # stopped after its time, and not tried again for minutes more
+        assert time.monotonic() - started < 15
+        assert list(w.say("Encore")) == pytest.approx([.1, .2, .3, .4])   # a new process reads the next passage
+        assert (tmp_path / "starts").read_text() == "2"
     finally:
         w.close()
+
+
+GRANDCHILD = r"""
+import json, os, subprocess, sys, time
+# like `uv run`: the process started is not the one that reads, which is its child
+child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
+open(os.path.join(sys.argv[1], "child"), "w").write(str(child.pid))
+sys.stdout.buffer.write(b'{"rate": 8000}\n'); sys.stdout.buffer.flush()
+for line in sys.stdin:
+    time.sleep(60)
+"""
+
+
+def test_a_stopped_voice_takes_its_children_with_it(tmp_path, monkeypatch):
+    import os
+    monkeypatch.setattr(b, "WORKER_TIMEOUT", 1)
+    w = LocalWorker("Fake TTS", "fake|{voice}", GRANDCHILD, [], [str(tmp_path), "v"])
+    child = int((tmp_path / "child").read_text())
+    try:
+        with pytest.raises(b.VoiceHung):
+            w.say("a")
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            try:
+                os.kill(child, 0)
+            except ProcessLookupError:
+                break
+            if Path(f"/proc/{child}/stat").exists() and Path(f"/proc/{child}/stat").read_text().split()[2] == "Z":
+                break                                # killed, waiting for its parent to collect it
+            time.sleep(0.05)
+        else:
+            pytest.fail("the model process was left running")
+    finally:
+        w.close()
+
+
+def test_after_a_crash_the_next_passage_always_gets_a_new_process(tmp_path, sandbox):
+    for _ in range(5):
+        (tmp_path / "starts").unlink(missing_ok=True)
+        w = worker(tmp_path, "x")
+        try:
+            assert b.say_safely(w, "crash") is not None    # the retry already reads it, in a new process
+            assert w.say("Encore") is not None
+        finally:
+            w.close()
+
+
+def test_a_broken_voice_loses_no_passage_for_the_next_run(tmp_path, sandbox):
+    script = [(f"p{i}.", 0.1) for i in range(1, 7)]
+    pcm = tmp_path / "ch.pcm"
+    b.SKIPPED.clear()
+
+    class Dies(FakeVoice):                           # reads p1, then nothing
+        def say(self, text):
+            if text != "p1.":
+                raise ValueError("broken")
+            return super().say(text)
+    with pytest.raises(b.ReadingError):
+        b.render_chapter(Dies(), script, pcm)
+    assert b.SKIPPED == []                           # read again next time, so not counted as left out
+    again = FakeVoice()
+    b.render_chapter(again, script, pcm)
+    assert again.said == ["p2.", "p3.", "p4.", "p5.", "p6."]
+    whole = tmp_path / "whole.pcm"
+    b.render_chapter(FakeVoice(), script, whole)
+    assert pcm.read_bytes() == whole.read_bytes()
+
+
+def test_a_full_disk_said_by_ffmpeg_is_recognised(tmp_path, monkeypatch):
+    def full(command, capture_output=False, **k):
+        return subprocess.CompletedProcess(command, 1, b"", b"Error writing trailer: No space left on device")
+    monkeypatch.setattr(b.subprocess, "run", full)
+    with pytest.raises(OSError) as e:
+        b.run_ffmpeg(["ffmpeg"])
+    assert b.disk_full(e.value, tmp_path)
+    other = lambda command, capture_output=False, **k: subprocess.CompletedProcess(command, 1, b"", b"Invalid data")
+    monkeypatch.setattr(b.subprocess, "run", other)
+    with pytest.raises(subprocess.CalledProcessError):
+        b.run_ffmpeg(["ffmpeg"])
+
+
+def test_a_full_disk_while_writing_wav_leaves_nothing_behind(tmp_path, monkeypatch):
+    pcm = tmp_path / "a.pcm"
+    write_pcm(pcm, 0.5)
+    def half(path, *a, **k):
+        Path(path).write_bytes(b"half")
+        raise RuntimeError("System error")
+    monkeypatch.setattr(sf, "write", half)
+    monkeypatch.setattr(b.shutil, "disk_usage", lambda p: argparse.Namespace(total=1, used=1, free=0))
+    with pytest.raises(OSError) as e:
+        b.encode(pcm, RATE, tmp_path / "01 - Un.wav", {})
+    assert b.disk_full(e.value, tmp_path)
+    assert not list(tmp_path.glob(".tmp-*")) and pcm.exists()
+
+
+def test_the_space_of_a_chapter_begun_is_not_asked_again(tmp_path, voices, sandbox, monkeypatch):
+    book = make_epub(tmp_path / "book.epub", TITLES)
+    out = tmp_path / "out"
+    out.mkdir()
+    asked = []
+    monkeypatch.setattr(b, "check_space", lambda folder, need: asked.append(need))
+    b.run_book(book, [1], "fr", make_args(no_m4b=True), out)
+    (out / ".tmp-02.pcm").write_bytes(b"\0" * 1_000_000)
+    monkeypatch.setattr(b, "render_chapter", lambda *a, **k: (_ for _ in ()).throw(b.Stopped()))
+    with pytest.raises(b.Stopped):
+        b.run_book(book, [2], "fr", make_args(no_m4b=True), out)
+    full = b.space_needed(sum(b.script_chars(b.build_script(book.chapters[1], True, "fr")) for _ in [0]),
+                          b.script_chars(b.build_script(book.chapters[1], True, "fr")), book.chapters[1].chars, "m4a", False)
+    assert asked[-1] == full - 1_000_000

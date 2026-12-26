@@ -1329,6 +1329,14 @@ class Stopped(Exception):
     pass
 
 
+class VoiceHung(RuntimeError):
+    """The voice stopped answering: it was stopped, and is started again at the next passage."""
+
+
+class ReadingError(Exception):
+    """A failure said in plain words to the reader, unlike an error of the program."""
+
+
 SKIPPED: list[str] = []                              # passages left out of the book being read, for its note in the queue
 
 
@@ -1636,6 +1644,9 @@ def say_safely(synth, text: str):
             return synth.say(text)
         except (Stopped, KeyboardInterrupt, SystemExit):
             raise
+        except VoiceHung as e:                       # each try would cost minutes: left out at once
+            REPORT.log(f"   Left out a passage the voice got stuck on: {text[:80]}")
+            return None
         except Exception as e:
             error = e
     import numpy as np
@@ -1648,6 +1659,9 @@ def say_safely(synth, text: str):
                 pieces.append(np.asarray(synth.say(sentence), dtype=np.float32).reshape(-1))
             except (Stopped, KeyboardInterrupt, SystemExit):
                 raise
+            except VoiceHung:
+                REPORT.log(f"   Left out a sentence the voice got stuck on: {sentence[:80]}")
+                break
             except Exception as e:
                 error = e
                 REPORT.log(f"   Left out a sentence the voice could not read: {sentence[:80]}")
@@ -1683,6 +1697,7 @@ def render_chapter(synth, script: list[tuple[str, float]], pcm: Path, tracker: T
             tracker.skip(script_chars(script[:start]))
     new_samples = 0
     failed = 0                                       # passages in a row the voice could not read
+    before_failing = (start, size)                   # where the run of failures began
     with open(pcm, "r+b" if start else "wb") as out:
         out.truncate(size)                           # drop a passage that was cut mid-write
         out.seek(size)
@@ -1692,10 +1707,20 @@ def render_chapter(synth, script: list[tuple[str, float]], pcm: Path, tracker: T
             audio = say_safely(synth, text)
             rate = synth.sample_rate
             if audio is None:
+                if not failed:
+                    before_failing = (i - 1, size)
                 failed += 1
                 SKIPPED.append(text)
                 if failed >= GIVE_UP_AFTER or i == len(script) and failed == i:
-                    raise RuntimeError(f"The voice could not read {failed} passages in a row. Start the queue again; if it fails "
+                    # The voice is broken, not the text: the passages it just missed are read again next time.
+                    done, size = before_failing
+                    out.truncate(size)
+                    tmp = state_file.with_suffix(".json.tmp")
+                    tmp.write_text(json.dumps({"key": key, "done": done, "bytes": size, "rate": rate or synth.sample_rate,
+                                               "levelled": levelled}))
+                    tmp.replace(state_file)
+                    del SKIPPED[-failed:]
+                    raise ReadingError(f"The voice could not read {failed} passages in a row. Start the queue again; if it fails "
                                        "at the same place, try another voice or model.")
                 audio = np.zeros(0, dtype=np.float32)
             else:
@@ -1748,6 +1773,16 @@ def audio_seconds(path: Path) -> float:
     return int(h) * 3600 + int(m) * 60 + float(sec)
 
 
+def run_ffmpeg(command: list[str]) -> None:
+    """ffmpeg, with a full disk turned into the error that says so: ffmpeg only says it in its own words."""
+    done = subprocess.run(command, capture_output=True)
+    if done.returncode:
+        if b"No space left on device" in done.stderr:
+            raise OSError(errno.ENOSPC, "No space left on device")
+        sys.stderr.write(done.stderr.decode(errors="replace"))
+        raise subprocess.CalledProcessError(done.returncode, command, stderr=done.stderr)
+
+
 def encode(pcm: Path, rate: int, target: Path, tags: dict[str, str]) -> None:
     """Raw audio -> final file. The raw file and its saved position are removed once the file is complete."""
     tmp = target.with_name(".tmp-" + target.name)
@@ -1755,14 +1790,21 @@ def encode(pcm: Path, rate: int, target: Path, tags: dict[str, str]) -> None:
         import numpy as np
         import soundfile as sf
 
-        sf.write(str(tmp), np.fromfile(pcm, dtype="<i2"), rate, subtype="PCM_16", format="WAV")
+        try:
+            sf.write(str(tmp), np.fromfile(pcm, dtype="<i2"), rate, subtype="PCM_16", format="WAV")
+        except BaseException as e:
+            full = shutil.disk_usage(tmp.parent).free < 1_000_000    # measured before the half-written file goes
+            tmp.unlink(missing_ok=True)
+            if full and not isinstance(e, (KeyboardInterrupt, OSError)):
+                raise OSError(errno.ENOSPC, "No space left on device") from e
+            raise
     else:
         codec = ["-c:a", "aac", "-b:a", "64k"] if target.suffix == ".m4a" else ["-c:a", "libmp3lame", "-q:a", "5"]
         meta = [x for k, v in tags.items() if v for x in ("-metadata", f"{k}={v}")]
         fmt = "mp4" if target.suffix == ".m4a" else "mp3"
         try:
-            subprocess.run([ffmpeg_exe(), "-y", "-loglevel", "error", "-f", "s16le", "-ar", str(rate), "-ac", "1", "-i", str(pcm),
-                            *codec, *meta, "-f", fmt, str(tmp)], check=True)
+            run_ffmpeg([ffmpeg_exe(), "-y", "-loglevel", "error", "-f", "s16le", "-ar", str(rate), "-ac", "1", "-i", str(pcm),
+                        *codec, *meta, "-f", fmt, str(tmp)])
         except BaseException:
             tmp.unlink(missing_ok=True)
             raise
@@ -1832,8 +1874,10 @@ def build_m4b(files: list[tuple[str, Path]], target: Path, book: Book, cover: Pa
                 with_cover = subprocess.run([*base, "-i", str(cover), "-map_metadata", "1", "-map", "0:a", "-map", "2:v", "-c", "copy",
                                              "-disposition:v:0", "attached_pic", "-f", "mp4", str(tmp_target)], capture_output=True)
                 done = with_cover.returncode == 0
+                if b"No space left on device" in with_cover.stderr:
+                    raise OSError(errno.ENOSPC, "No space left on device")
             if not done:
-                subprocess.run([*base, "-map_metadata", "1", "-map", "0:a", "-c", "copy", "-f", "mp4", str(tmp_target)], check=True)
+                run_ffmpeg([*base, "-map_metadata", "1", "-map", "0:a", "-c", "copy", "-f", "mp4", str(tmp_target)])
             tmp_target.replace(target)
         finally:
             tmp_target.unlink(missing_ok=True)
@@ -1977,7 +2021,9 @@ class WorkerSynth:
         return [uv, "run", "--no-project", "--python", "3.12", *with_args, "python", "-u", str(self._script), *self._argv]
 
     def _start(self, limit: float | None = None) -> None:
-        self.proc = subprocess.Popen(self._command(), stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0)
+        # its own process group: uv starts python as a child, and both must go when it is stopped
+        self.proc = subprocess.Popen(self._command(), stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0,
+                                     start_new_session=True)
         # the first start installs and downloads, so it has no time limit; a restart has one
         self.sample_rate = int(self._header(None if limit is None else time.monotonic() + limit)["rate"])
 
@@ -1994,7 +2040,7 @@ class WorkerSynth:
             wait = None if deadline is None else deadline - time.monotonic()
             if wait is not None and (wait <= 0 or not select.select([fd], [], [], wait)[0]):
                 self._kill()
-                raise RuntimeError(f"{self.label} did not answer for {int(WORKER_TIMEOUT // 60)} minutes: it will be started again.")
+                raise VoiceHung(f"{self.label} did not answer for {int(WORKER_TIMEOUT // 60)} minutes: it will be started again.")
             part = os.read(fd, 1 if line else min(size - len(data), 1 << 20))
             if not part:
                 break
@@ -2004,6 +2050,7 @@ class WorkerSynth:
     def _header(self, deadline: float | None) -> dict:
         line = self._read(1 << 16, deadline, line=True)
         if not line.strip():
+            self._kill()                             # so that the next passage starts a new one
             raise RuntimeError(f"{self.label} stopped. The reason is in the Terminal window, just above.")
         header = json.loads(line)
         if header.get("error"):
@@ -2026,19 +2073,30 @@ class WorkerSynth:
         size = 4 * int(self._header(deadline)["samples"])
         data = self._read(size, deadline)
         if len(data) < size:
+            self._kill()
             raise RuntimeError(f"{self.label} stopped in the middle of a passage.")
         return np.frombuffer(data, dtype="<f4").copy()
 
     def _kill(self) -> None:
-        """Stop the process and wait for it, so that the next passage sees it stopped and starts a new one."""
-        self.proc.kill()
+        """Stop the process and its children, and wait for it, so that the next passage starts a new one."""
+        import signal
+
+        try:
+            os.killpg(self.proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
+            self.proc.kill()
         try:
             self.proc.wait(timeout=10)
         except subprocess.TimeoutExpired:
             pass
+        for pipe in (self.proc.stdin, self.proc.stdout):
+            try:
+                pipe.close()
+            except (OSError, ValueError, AttributeError):
+                pass
 
     def close(self) -> None:
-        if self.proc is not None and self.proc.poll() is None:
+        if self.proc is not None:
             self._kill()
         shutil.rmtree(self._dir, ignore_errors=True)
 
@@ -2687,7 +2745,6 @@ def run_compare(sample: Chapter, language: str, args, out_dir: Path, models: lis
     return results
 
 
-CHARS_PER_SECOND = 15                                # a voice reads about 15 characters a second
 BYTES_PER_SECOND = {"m4a": 8000, "mp3": 16000, "wav": 48000}
 PCM_BYTES_PER_SECOND = 48000                         # the raw audio of the chapter being read, before it is encoded
 DISK_FULL = "The disk is full. Free up some space, then start the queue again: everything read so far is kept."
@@ -2758,9 +2815,10 @@ def run_book(book: Book, selection: list[int], language: str, args, out_dir: Pat
     REPORT.plan([{"n": n, "title": book.chapters[n - 1].title, "chars": book.chapters[n - 1].chars, "done": n not in todo}
                  for n in selection])
     if todo:
+        begun = sum(p.stat().st_size for n in todo if (p := out_dir / f".tmp-{n:02d}.pcm").exists())   # a chapter begun
         check_space(out_dir, space_needed(sum(script_chars(s) for s in scripts.values()), max(map(script_chars, scripts.values())),
                                           sum(book.chapters[n - 1].chars for n in selection),
-                                          fmt, not args.no_m4b and fmt == "m4a"))
+                                          fmt, not args.no_m4b and fmt == "m4a") - begun)
     SKIPPED.clear()
     model = args.model or default_model(language)
     # The percentage is of all the chapters chosen, those already done included, so that it
@@ -3629,7 +3687,7 @@ function showQueue(s) {
     const what = row.querySelector(".what"); what.textContent = q.status === "error" && q.note ? "Failed: " + q.note : STATUS[q.status]; if (q.status === "error") what.className = "note";
     if (q.status === "done" && q.note) q.note.split("\n").forEach(t => { const n = document.createElement("span"); n.className = "hint warn"; n.textContent = t; row.append(n); });
     if (q.status === "done") { const h = document.createElement("span"); h.className = "hint";
-      h.textContent = q.iphone ? "Copied to iCloud Drive. On your iPhone: Files, iCloud Drive, Audiobooks, then open the .m4b file in an audiobook player."
+      h.textContent = q.iphone && !(q.note || "").includes("Not copied to iCloud Drive") ? "Copied to iCloud Drive. On your iPhone: Files, iCloud Drive, Audiobooks, then open the .m4b file in an audiobook player."
                                : "The audiobook is the .m4b file in its folder."; row.append(h); }
     if (canMove) {
       row.classList.add("movable"); row.draggable = true; row.title = "Drag to change the order. The book being read stays where it is.";
@@ -4303,6 +4361,8 @@ def serve_ui(args, port: int = 8765, open_browser: bool = True) -> int:
 
     def run_queue() -> None:
         """Read the waiting books one after the other, in the order of the list."""
+        if state.stop:                               # stopped before it began
+            return
         resume_at_login(True)
         while not state.stop:
             with lock:
@@ -4326,12 +4386,15 @@ def serve_ui(args, port: int = 8765, open_browser: bool = True) -> int:
                 status = "waiting"                   # its position is kept: it goes on from there next time
                 raise
             except BaseException as e:               # one bad book must not block the ones behind it
-                status, note = "error", (str(e) if isinstance(e, SystemExit) else f"{type(e).__name__}: {e}")[:200]
+                status, note = "error", (str(e) if isinstance(e, (SystemExit, ReadingError)) else f"{type(e).__name__}: {e}")[:200]
                 state.log(f"Could not finish this book: {note}")
             finally:
                 with lock:
                     item["status"], item["note"] = status, note
-                    save_queue()
+                    try:
+                        save_queue()
+                    except OSError as e:             # a full disk: what went wrong with the book matters more
+                        state.log(f"Could not save the queue: {e}")
             notify(f"{item['title']} is ready to listen to." if status == "done" else f"{item['title']} could not be finished.")
         if not state.stop:
             resume_at_login(False)
@@ -4362,6 +4425,12 @@ def serve_ui(args, port: int = 8765, open_browser: bool = True) -> int:
             state.log("The reading had been interrupted: it carries on where it stopped.")
         jobs.put({"kind": "queue"})
 
+    # Closing the Terminal window is quitting, as Ctrl+C is: the reading does not start again at login.
+    import signal
+    if threading.current_thread() is threading.main_thread() and hasattr(signal, "SIGHUP"):
+        def hang_up(*_):
+            raise KeyboardInterrupt
+        signal.signal(signal.SIGHUP, hang_up)
     # The voice model runs here, in the main thread: the web server only hands over jobs.
     while True:
         job = jobs.get()
@@ -4388,6 +4457,8 @@ def serve_ui(args, port: int = 8765, open_browser: bool = True) -> int:
             resume_at_login(False)                   # Ctrl+C: stopped on purpose
             raise
         except BaseException as e:
+            if job["kind"] == "queue" and not session["restart"]:
+                resume_at_login(False)               # the queue broke down: starting it at login would only break again
             state.error = f"{type(e).__name__}: {e}" if not isinstance(e, SystemExit) else str(e)
             import traceback
             traceback.print_exc()
