@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import errno
 import json
 import os
 import posixpath
@@ -1328,6 +1329,9 @@ class Stopped(Exception):
     pass
 
 
+SKIPPED: list[str] = []                              # passages left out of the book being read, for its note in the queue
+
+
 class Report:
     """Where messages go. The command line prints them, the web page shows them."""
 
@@ -1617,6 +1621,42 @@ def level(audio, rate: int):
     return out.astype(np.float32)
 
 
+GIVE_UP_AFTER = 3        # passages in a row the voice cannot read: then it is the voice that is broken, not the text
+
+
+def say_safely(synth, text: str):
+    """The passage read aloud, or None if the voice cannot read it.
+
+    One odd sentence must not stop a whole book in the night: the passage is tried again
+    (a voice in its own process restarts if it stopped), then sentence by sentence,
+    leaving out only what cannot be read."""
+    error: BaseException | None = None
+    for _ in range(2):
+        try:
+            return synth.say(text)
+        except (Stopped, KeyboardInterrupt, SystemExit):
+            raise
+        except Exception as e:
+            error = e
+    import numpy as np
+
+    sentences = [x for x in re.split(r"(?<=[.!?…;:»])\s+", text) if x.strip()]
+    if len(sentences) > 1:
+        pieces = []
+        for sentence in sentences:
+            try:
+                pieces.append(np.asarray(synth.say(sentence), dtype=np.float32).reshape(-1))
+            except (Stopped, KeyboardInterrupt, SystemExit):
+                raise
+            except Exception as e:
+                error = e
+                REPORT.log(f"   Left out a sentence the voice could not read: {sentence[:80]}")
+        if pieces:
+            return np.concatenate(pieces)
+    REPORT.log(f"   Left out a passage the voice could not read ({type(error).__name__}: {str(error)[:120]}): {text[:80]}")
+    return None
+
+
 def render_chapter(synth, script: list[tuple[str, float]], pcm: Path, tracker: Tracker | None = None, resume: bool = True):
     """Read one chapter into a raw audio file, passage by passage.
 
@@ -1642,15 +1682,25 @@ def render_chapter(synth, script: list[tuple[str, float]], pcm: Path, tracker: T
         if tracker:
             tracker.skip(script_chars(script[:start]))
     new_samples = 0
+    failed = 0                                       # passages in a row the voice could not read
     with open(pcm, "r+b" if start else "wb") as out:
         out.truncate(size)                           # drop a passage that was cut mid-write
         out.seek(size)
         for i, (text, pause) in enumerate(script[start:], start + 1):
             if tracker:
                 tracker.start_clock()
-            audio = synth.say(text)
+            audio = say_safely(synth, text)
             rate = synth.sample_rate
-            if levelled:
+            if audio is None:
+                failed += 1
+                SKIPPED.append(text)
+                if failed >= GIVE_UP_AFTER or i == len(script) and failed == i:
+                    raise RuntimeError(f"The voice could not read {failed} passages in a row. Start the queue again; if it fails "
+                                       "at the same place, try another voice or model.")
+                audio = np.zeros(0, dtype=np.float32)
+            else:
+                failed = 0
+            if levelled and len(audio):
                 audio = level(audio, rate)
             data = np.concatenate([np.clip(audio, -1.0, 1.0), np.zeros(int(pause * rate), dtype=np.float32)])
             out.write((data * 32767).astype("<i2").tobytes())
@@ -1710,19 +1760,44 @@ def encode(pcm: Path, rate: int, target: Path, tags: dict[str, str]) -> None:
         codec = ["-c:a", "aac", "-b:a", "64k"] if target.suffix == ".m4a" else ["-c:a", "libmp3lame", "-q:a", "5"]
         meta = [x for k, v in tags.items() if v for x in ("-metadata", f"{k}={v}")]
         fmt = "mp4" if target.suffix == ".m4a" else "mp3"
-        subprocess.run([ffmpeg_exe(), "-y", "-loglevel", "error", "-f", "s16le", "-ar", str(rate), "-ac", "1", "-i", str(pcm),
-                        *codec, *meta, "-f", fmt, str(tmp)], check=True)
+        try:
+            subprocess.run([ffmpeg_exe(), "-y", "-loglevel", "error", "-f", "s16le", "-ar", str(rate), "-ac", "1", "-i", str(pcm),
+                            *codec, *meta, "-f", fmt, str(tmp)], check=True)
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
     tmp.replace(target)                              # a half-written file is never left behind
     pcm.unlink()
     pcm.with_suffix(".json").unlink(missing_ok=True)
 
 
+def on_battery() -> bool:
+    """The Mac runs on its battery (macOS pmset): it can then sleep, or run out, during the night."""
+    if sys.platform != "darwin":
+        return False
+    try:
+        out = subprocess.run(["pmset", "-g", "batt"], capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return "'Battery Power'" in out
+
+
+_warned_battery: list[bool] = []
+
+
 @contextmanager
 def keep_awake():
-    """Stop the Mac from going to sleep while a book is being read (macOS caffeinate)."""
+    """Stop the Mac from going to sleep while a book is being read (macOS caffeinate).
+
+    caffeinate keeps it awake on battery too, but nothing keeps a Mac awake with its lid
+    closed: the reading then waits until it wakes. Said once, when the Mac is on battery."""
     proc = None
     if sys.platform == "darwin" and shutil.which("caffeinate"):
         proc = subprocess.Popen(["caffeinate", "-i", "-s", "-w", str(os.getpid())])
+        if not _warned_battery and on_battery():
+            _warned_battery.append(True)
+            REPORT.log("This Mac is on battery. To read through the night, plug it in and leave the lid open: "
+                       "a closed Mac goes to sleep, and the reading waits until it wakes.")
     try:
         yield
     finally:
@@ -1735,6 +1810,7 @@ def build_m4b(files: list[tuple[str, Path]], target: Path, book: Book, cover: Pa
     def esc(s: str) -> str:
         return re.sub(r"([=;#\\\n])", r"\\\1", s)
 
+    tmp_target = target.with_name(".tmp-" + target.name)   # a good file is only replaced by a complete one
     meta = [";FFMETADATA1", f"title={esc(book.title)}", f"artist={esc(book.author)}", f"album={esc(book.title)}", "genre=Audiobook"]
     start = 0
     with tempfile.TemporaryDirectory() as tmp:
@@ -1750,12 +1826,17 @@ def build_m4b(files: list[tuple[str, Path]], target: Path, book: Book, cover: Pa
         meta_file = Path(tmp) / "meta.txt"
         meta_file.write_text("\n".join(meta), encoding="utf-8")
         base = [ffmpeg_exe(), "-y", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i", str(listing), "-i", str(meta_file)]
-        if cover and cover.exists():                 # the cover shows up in audiobook players
-            with_cover = subprocess.run([*base, "-i", str(cover), "-map_metadata", "1", "-map", "0:a", "-map", "2:v", "-c", "copy",
-                                         "-disposition:v:0", "attached_pic", "-f", "mp4", str(target)], capture_output=True)
-            if with_cover.returncode == 0:
-                return
-        subprocess.run([*base, "-map_metadata", "1", "-map", "0:a", "-c", "copy", "-f", "mp4", str(target)], check=True)
+        try:
+            done = False
+            if cover and cover.exists():             # the cover shows up in audiobook players
+                with_cover = subprocess.run([*base, "-i", str(cover), "-map_metadata", "1", "-map", "0:a", "-map", "2:v", "-c", "copy",
+                                             "-disposition:v:0", "attached_pic", "-f", "mp4", str(tmp_target)], capture_output=True)
+                done = with_cover.returncode == 0
+            if not done:
+                subprocess.run([*base, "-map_metadata", "1", "-map", "0:a", "-c", "copy", "-f", "mp4", str(tmp_target)], check=True)
+            tmp_target.replace(target)
+        finally:
+            tmp_target.unlink(missing_ok=True)
 
 
 # --------------------------------------------------------------------------
@@ -1871,30 +1952,58 @@ for line in sys.stdin:
 
 
 class WorkerSynth:
-    """A model that lives in its own process and environment. Text goes in, raw audio comes back."""
+    """A model that lives in its own process and environment. Text goes in, raw audio comes back.
+
+    If the process stops, it is started again at the next passage; if it stops answering,
+    it is stopped after a while instead of holding the whole night."""
 
     def __init__(self, label: str, key: str, worker: str, packages: list[str], argv: list[str]):
-        uv = shutil.which("uv")
-        if not uv:
-            sys.exit(f"{label} needs uv to install itself (https://docs.astral.sh/uv/).")
         self.label, self._key, self.default_voice = label, key, argv[-1]
+        self._packages, self._argv = packages, argv
+        self.proc = None
         self.set_voice(None)
         self._dir = tempfile.mkdtemp(prefix="book2audio-worker-")
-        script = Path(self._dir) / "worker.py"
-        script.write_text(worker)
+        self._script = Path(self._dir) / "worker.py"
+        self._script.write_text(worker)
+        self._command()                              # no uv: said now, before anything is read
         REPORT.log(f"Loading {label} ({', '.join(argv)}). The first use installs it and downloads the model.")
-        with_args = [x for name in packages for x in ("--with", name)]
-        self.proc = subprocess.Popen([uv, "run", "--no-project", "--python", "3.12", *with_args,
-                                      "python", "-u", str(script), *argv], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
-        self.sample_rate = int(self._header()["rate"])
+        self._start()
+
+    def _command(self) -> list[str]:
+        uv = shutil.which("uv")
+        if not uv:
+            sys.exit(f"{self.label} needs uv to install itself (https://docs.astral.sh/uv/).")
+        with_args = [x for name in self._packages for x in ("--with", name)]
+        return [uv, "run", "--no-project", "--python", "3.12", *with_args, "python", "-u", str(self._script), *self._argv]
+
+    def _start(self, limit: float | None = None) -> None:
+        self.proc = subprocess.Popen(self._command(), stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0)
+        # the first start installs and downloads, so it has no time limit; a restart has one
+        self.sample_rate = int(self._header(None if limit is None else time.monotonic() + limit)["rate"])
 
     def set_voice(self, voice: str | None, language: str = "") -> None:
         self.voice = voice or self.default_voice
         self.key = self._key.format(voice=self.voice)
 
-    def _header(self) -> dict:
-        line = self.proc.stdout.readline()
-        if not line:
+    def _read(self, size: int, deadline: float | None, line: bool = False) -> bytes:
+        """Bytes from the process, giving up at the deadline. A line ends at its newline."""
+        import select
+
+        fd, data = self.proc.stdout.fileno(), bytearray()
+        while len(data) < size and not (line and data.endswith(b"\n")):
+            wait = None if deadline is None else deadline - time.monotonic()
+            if wait is not None and (wait <= 0 or not select.select([fd], [], [], wait)[0]):
+                self._kill()
+                raise RuntimeError(f"{self.label} did not answer for {int(WORKER_TIMEOUT // 60)} minutes: it will be started again.")
+            part = os.read(fd, 1 if line else min(size - len(data), 1 << 20))
+            if not part:
+                break
+            data += part
+        return bytes(data)
+
+    def _header(self, deadline: float | None) -> dict:
+        line = self._read(1 << 16, deadline, line=True)
+        if not line.strip():
             raise RuntimeError(f"{self.label} stopped. The reason is in the Terminal window, just above.")
         header = json.loads(line)
         if header.get("error"):
@@ -1904,21 +2013,37 @@ class WorkerSynth:
     def say(self, text: str):
         import numpy as np
 
-        self.proc.stdin.write((json.dumps({"text": text, "voice": self.voice}) + "\n").encode())
-        self.proc.stdin.flush()
-        size = 4 * int(self._header()["samples"])
-        data = b""
-        while len(data) < size:
-            part = self.proc.stdout.read(size - len(data))
-            if not part:
-                raise RuntimeError(f"{self.label} stopped in the middle of a passage.")
-            data += part
+        if self.proc is None or self.proc.poll() is not None:
+            REPORT.log(f"   {self.label} had stopped: starting it again.")
+            self._start(2 * WORKER_TIMEOUT)
+        deadline = time.monotonic() + WORKER_TIMEOUT + len(text)
+        try:
+            self.proc.stdin.write((json.dumps({"text": text, "voice": self.voice}) + "\n").encode())
+            self.proc.stdin.flush()
+        except (BrokenPipeError, OSError):
+            self._kill()
+            raise RuntimeError(f"{self.label} stopped.")
+        size = 4 * int(self._header(deadline)["samples"])
+        data = self._read(size, deadline)
+        if len(data) < size:
+            raise RuntimeError(f"{self.label} stopped in the middle of a passage.")
         return np.frombuffer(data, dtype="<f4").copy()
 
+    def _kill(self) -> None:
+        """Stop the process and wait for it, so that the next passage sees it stopped and starts a new one."""
+        self.proc.kill()
+        try:
+            self.proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            pass
+
     def close(self) -> None:
-        if self.proc.poll() is None:
-            self.proc.kill()
+        if self.proc is not None and self.proc.poll() is None:
+            self._kill()
         shutil.rmtree(self._dir, ignore_errors=True)
+
+
+WORKER_TIMEOUT = 300     # seconds a voice in its own process may stay silent on one passage (plus one per character)
 
 
 def worker_synth(model: str, language: str, voice: str | None) -> WorkerSynth:
@@ -2562,7 +2687,66 @@ def run_compare(sample: Chapter, language: str, args, out_dir: Path, models: lis
     return results
 
 
-def run_book(book: Book, selection: list[int], language: str, args, out_dir: Path) -> None:
+CHARS_PER_SECOND = 15                                # a voice reads about 15 characters a second
+BYTES_PER_SECOND = {"m4a": 8000, "mp3": 16000, "wav": 48000}
+PCM_BYTES_PER_SECOND = 48000                         # the raw audio of the chapter being read, before it is encoded
+DISK_FULL = "The disk is full. Free up some space, then start the queue again: everything read so far is kept."
+
+
+def size_text(n: float) -> str:
+    return f"{n / 1e9:.1f} GB" if n >= 1e9 else f"{max(1, round(n / 1e6))} MB"
+
+
+def space_needed(chars_todo: int, chars_biggest: int, chars_book: int, fmt: str, m4b: bool) -> int:
+    """Bytes a reading needs on the disk: the chapter files left, the raw audio of the
+    longest chapter while it is read, the audiobook file, and some room to spare."""
+    seconds = lambda chars: chars / CHARS_PER_SECOND
+    need = seconds(chars_todo) * BYTES_PER_SECOND.get(fmt, 48000) + seconds(chars_biggest) * PCM_BYTES_PER_SECOND
+    if m4b:
+        need += seconds(chars_book) * BYTES_PER_SECOND["m4a"]
+    return int(need) + 200_000_000
+
+
+def check_space(folder: Path, need: int) -> None:
+    free = shutil.disk_usage(folder).free
+    if free < need:
+        raise SystemExit(f"Not enough free space on the disk: this book needs about {size_text(need)}, and {size_text(free)} "
+                         "are free. Free up some space, then start again.")
+
+
+def disk_full(error: BaseException, folder: Path) -> bool:
+    if isinstance(error, OSError) and error.errno == errno.ENOSPC:
+        return True
+    try:                                             # ffmpeg says it in its own words: look at the disk instead
+        return isinstance(error, subprocess.CalledProcessError) and shutil.disk_usage(folder).free < 50_000_000
+    except OSError:
+        return False
+
+
+def copy_to_icloud(target: Path) -> str:
+    """Copy the audiobook to iCloud Drive. Returns what went wrong, if anything: the book itself is fine either way."""
+    if not ICLOUD.exists():
+        REPORT.log("iCloud Drive is not enabled on this Mac: AirDrop the .m4b file to your iPhone instead.")
+        return "Not copied to iCloud Drive: it is not enabled on this Mac."
+    dest = ICLOUD / "Audiobooks"
+    tmp = dest / (".tmp-" + target.name)
+    try:
+        dest.mkdir(exist_ok=True)
+        shutil.copyfile(target, tmp)                 # the iPhone never sees a half-copied file
+        tmp.replace(dest / target.name)
+    except OSError as e:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        REPORT.log(f"Could not copy the audiobook to iCloud Drive ({e.strerror or e}). It is in its folder on this Mac.")
+        return "Not copied to iCloud Drive: the copy failed. The audiobook is in its folder on this Mac."
+    REPORT.log(f"Copied to iCloud Drive/Audiobooks. On the iPhone: Files app > iCloud Drive > Audiobooks > {target.name}")
+    return ""
+
+
+def run_book(book: Book, selection: list[int], language: str, args, out_dir: Path) -> list[str]:
+    """Read the chosen chapters and build the audiobook. Returns notes on what went less well."""
     fmt = pick_format(args.format)
     out_dir.mkdir(parents=True, exist_ok=True)
     read_titles = not args.no_titles
@@ -2573,6 +2757,11 @@ def run_book(book: Book, selection: list[int], language: str, args, out_dir: Pat
     scripts = {n: build_script(book.chapters[n - 1], read_titles, language, args.plain) for n in todo}
     REPORT.plan([{"n": n, "title": book.chapters[n - 1].title, "chars": book.chapters[n - 1].chars, "done": n not in todo}
                  for n in selection])
+    if todo:
+        check_space(out_dir, space_needed(sum(script_chars(s) for s in scripts.values()), max(map(script_chars, scripts.values())),
+                                          sum(book.chapters[n - 1].chars for n in selection),
+                                          fmt, not args.no_m4b and fmt == "m4a"))
+    SKIPPED.clear()
     model = args.model or default_model(language)
     # The percentage is of all the chapters chosen, those already done included, so that it
     # carries on after a pause instead of starting again from 0. The time left counts only what remains.
@@ -2585,32 +2774,12 @@ def run_book(book: Book, selection: list[int], language: str, args, out_dir: Pat
     if todo:
         REPORT.loading(None if loaded else load_times().get(model), tracker, ready=loaded)
     DOWNLOADED.clear()
-    with keep_awake():
-        synth = make_synth(args, language) if todo else None
-        reading_from = time.time()
-        if todo and not loaded and not DOWNLOADED:
-            save_load_time(model, reading_from - started)    # shown the next time this model loads
-        for n in todo:
-            chapter = book.chapters[n - 1]
-            REPORT.log(f"[{n}/{len(book.chapters)}] {chapter.title}")
-            REPORT.chapter(n)
-            pcm = out_dir / f".tmp-{n:02d}.pcm"
-            _, seconds, rate = render_chapter(synth, scripts[n], pcm, tracker)
-            audio_seconds += seconds
-            encode(pcm, rate, chapter_target(out_dir, n, chapter, fmt),
-                   {"title": chapter.title, "album": book.title, "artist": book.author, "track": str(n), "genre": "Audiobook"})
-            REPORT.chapter(n, finished=True)
-
-    elapsed = time.time() - started
-    if audio_seconds:
-        REPORT.log(f"Done: {fmt_duration(audio_seconds)} of audio in {fmt_duration(elapsed)} ({audio_seconds / max(elapsed, 1):.1f}x real time).")
-        if audio_seconds > 120:                      # long enough to be a fair measure of this machine
-            # the reading pace alone: the model load is shown, and counted, on its own
-            save_speed(model, audio_seconds / max(time.time() - reading_from, 1))
-    # The audiobook holds every chapter finished so far, from this run and earlier ones.
-    done = [(c.title, chapter_target(out_dir, n, c, fmt)) for n, c in enumerate(book.chapters, 1)
-            if chapter_target(out_dir, n, c, fmt).exists()]
-    if not args.no_m4b and fmt == "m4a" and done:
+    def assemble() -> Path | None:
+        """The audiobook holds every chapter finished so far, from this run and earlier ones."""
+        done = [(c.title, chapter_target(out_dir, n, c, fmt)) for n, c in enumerate(book.chapters, 1)
+                if chapter_target(out_dir, n, c, fmt).exists()]
+        if args.no_m4b or fmt != "m4a" or not done:
+            return None
         target = out_dir / f"{safe_name(book.title)}.m4b"
         cover = None
         if book.cover:
@@ -2618,17 +2787,60 @@ def run_book(book: Book, selection: list[int], language: str, args, out_dir: Pat
             cover.write_bytes(book.cover)
         build_m4b(done, target, book, cover)
         REPORT.log(f"Audiobook written to {target} ({len(done)} of {len(book.chapters)} chapters)")
-        if args.iphone:
-            if ICLOUD.exists():
-                dest = ICLOUD / "Audiobooks"
-                dest.mkdir(exist_ok=True)
-                shutil.copy2(target, dest / target.name)
-                REPORT.log(f"Copied to iCloud Drive/Audiobooks. On the iPhone: Files app > iCloud Drive > Audiobooks > {target.name}")
-            else:
-                REPORT.log("iCloud Drive is not enabled on this Mac: AirDrop the .m4b file to your iPhone instead.")
+        return target
+
+    reading_from = time.time()
+    with keep_awake():
+        try:
+            synth = make_synth(args, language) if todo else None
+            reading_from = time.time()
+            if todo and not loaded and not DOWNLOADED:
+                save_load_time(model, reading_from - started)    # shown the next time this model loads
+            for n in todo:
+                chapter = book.chapters[n - 1]
+                REPORT.log(f"[{n}/{len(book.chapters)}] {chapter.title}")
+                REPORT.chapter(n)
+                pcm = out_dir / f".tmp-{n:02d}.pcm"
+                _, seconds, rate = render_chapter(synth, scripts[n], pcm, tracker)
+                audio_seconds += seconds
+                encode(pcm, rate, chapter_target(out_dir, n, chapter, fmt),
+                       {"title": chapter.title, "album": book.title, "artist": book.author, "track": str(n), "genre": "Audiobook"})
+                REPORT.chapter(n, finished=True)
+        except (Stopped, KeyboardInterrupt):
+            raise
+        except Exception as e:
+            # The chapters already read are not lost: the audiobook is built with them before giving up.
+            if not disk_full(e, out_dir):
+                try:
+                    assemble()
+                except Exception as again:
+                    REPORT.log(f"The audiobook could not be built with the chapters read so far either: {again}")
+            if disk_full(e, out_dir):
+                raise SystemExit(DISK_FULL) from e
+            raise
+
+    elapsed = time.time() - started
+    if audio_seconds:
+        REPORT.log(f"Done: {fmt_duration(audio_seconds)} of audio in {fmt_duration(elapsed)} ({audio_seconds / max(elapsed, 1):.1f}x real time).")
+        if audio_seconds > 120:                      # long enough to be a fair measure of this machine
+            # the reading pace alone: the model load is shown, and counted, on its own
+            save_speed(model, audio_seconds / max(time.time() - reading_from, 1))
+    notes = []
+    if SKIPPED:
+        notes.append(f"{len(SKIPPED)} passage{'s' if len(SKIPPED) > 1 else ''} the voice could not read "
+                     f"{'were' if len(SKIPPED) > 1 else 'was'} left out.")
+    try:
+        target = assemble()
+    except Exception as e:
+        if disk_full(e, out_dir):
+            raise SystemExit(DISK_FULL) from e
+        raise
+    if target and args.iphone:
+        notes.append(copy_to_icloud(target))
     elif args.iphone:
         REPORT.log("The iPhone copy needs the m4a format (with ffmpeg) to build the audiobook file.")
     REPORT.log(f"Files are in {out_dir}")
+    return [n for n in notes if n]
 
 
 def open_book(path: Path, min_chars: int) -> Book:
@@ -2809,7 +3021,7 @@ PAGE = r"""<!doctype html>
   .q .meta { grid-column:2 / 4; display:flex; align-items:center; gap:12px; font-size:13px; color:var(--soft); }
   .q .mini { flex:1; max-width:160px; height:4px; background:var(--line); border-radius:2px; overflow:hidden; } .q .mini i { display:block; height:100%; background:var(--accent); } .q.done .mini i { background:var(--ok); }
   .q.error .note { color:var(--danger); }
-  .q .hint { grid-column:2 / 4; font-size:13px; color:var(--soft); }
+  .q .hint { grid-column:2 / 4; font-size:13px; color:var(--soft); } .q .hint.warn { color:var(--danger); }
   .row { display:flex; gap:10px; flex-wrap:wrap; align-items:center; margin-top:14px; }
 
   /* Add a book */
@@ -3016,6 +3228,11 @@ const MODELS_FR = { "Natural (Voxtral 4-bit)":"Naturel (Voxtral 4-bit)", "Natura
   "Kyutai TTS (experimental)":"Kyutai TTS (expérimental)", "Light, on the CPU (Pocket TTS)":"Léger, sur le processeur (Pocket TTS)",
   "Fast (Kokoro)":"Rapide (Kokoro)", "Your own voice (experimental)":"Votre propre voix (expérimental)" };
 const WORDS = { ...MODELS_FR,
+  "The disk is full. Free up some space, then start the queue again: everything read so far is kept.":
+    "Le disque est plein. Libérez de la place, puis relancez la file : tout ce qui a déjà été lu est gardé.",
+  "Not copied to iCloud Drive: it is not enabled on this Mac.": "Pas copié dans iCloud Drive : il n'est pas activé sur ce Mac.",
+  "Not copied to iCloud Drive: the copy failed. The audiobook is in its folder on this Mac.":
+    "Pas copié dans iCloud Drive : la copie a échoué. Le livre audio est dans son dossier sur ce Mac.",
   "On":"Allumé", "Off":"Éteint", "book2audio is off":"book2audio est éteint", "book2audio (off)":"book2audio (éteint)",
   "Everything read so far is kept, and the queue will be there next time. To turn it on again, open book2audio from your Applications folder. This page reconnects by itself.":
     "Tout ce qui a été lu est conservé, et la file d'attente sera là la prochaine fois. Pour le rallumer, ouvrez book2audio depuis votre dossier Applications. Cette page se reconnecte toute seule.",
@@ -3107,6 +3324,12 @@ const RULES = [
   [/^(\d+) books? waiting$/, (m, n) => `${n} livre${n === "1" ? "" : "s"} en attente`],
   [/^Book (\d+) of (\d+)$/, (m, a, b) => `Livre ${a} sur ${b}`],
   [/^Failed: (.*)$/s, (m, why) => `Échec : ${french(why)}`],
+  [/^(\d+) passages? the voice could not read (?:was|were) left out\.$/, (m, n) => n === "1" ? "Un passage que la voix n'a pas su lire a été omis." : `${n} passages que la voix n'a pas su lire ont été omis.`],
+  [/^Not enough free space on the disk: this book needs about ([\d.]+) (GB|MB), and ([\d.]+) (GB|MB) are free\. Free up some space, then start again\.$/,
+    (m, a, u, b, v) => `Pas assez de place sur le disque : ce livre a besoin d'environ ${num(a)} ${u === "GB" ? "Go" : "Mo"}, et ${num(b)} ${v === "GB" ? "Go" : "Mo"} sont libres. Libérez de la place, puis relancez.`],
+  [/^The voice could not read (\d+) passages in a row\. Start the queue again; if it fails at the same place, try another voice or model\.$/,
+    (m, n) => `La voix n'a pas su lire ${n} passages de suite. Relancez la file ; si l'échec revient au même endroit, essayez une autre voix ou un autre modèle.`],
+  [/^(.+) did not answer for (\d+) minutes: it will be started again\.$/, (m, v, n) => `${v} n'a pas répondu pendant ${n} minutes : il va être relancé.`],
   [/^Comparing models: (.+)$/, (m, model) => `Comparaison des modèles : ${french(model)}`],
   // why a dropped book cannot be read: "scan.pdf: scan.pdf has no text..."
   [/^(.+) holds pages as images or a PDF, not text that can be read aloud\.$/, (m, f) => `${f} contient des pages en images ou un PDF, pas un texte à lire à voix haute.`],
@@ -3404,6 +3627,7 @@ function showQueue(s) {
       <span class="meta"><span class="what"></span><span class="mini"><i style="width:${q.chapters ? 100 * q.done / q.chapters : 0}%"></i></span><span>${q.done} of ${q.chapters} chapters</span></span>`;
     row.querySelector(".t").textContent = q.title;
     const what = row.querySelector(".what"); what.textContent = q.status === "error" && q.note ? "Failed: " + q.note : STATUS[q.status]; if (q.status === "error") what.className = "note";
+    if (q.status === "done" && q.note) q.note.split("\n").forEach(t => { const n = document.createElement("span"); n.className = "hint warn"; n.textContent = t; row.append(n); });
     if (q.status === "done") { const h = document.createElement("span"); h.className = "hint";
       h.textContent = q.iphone ? "Copied to iCloud Drive. On your iPhone: Files, iCloud Drive, Audiobooks, then open the .m4b file in an audiobook player."
                                : "The audiobook is the .m4b file in its folder."; row.append(h); }
@@ -3562,6 +3786,47 @@ ICON_180 = "iVBORw0KGgoAAAANSUhEUgAAALQAAAC0CAYAAAA9zQYyAAAABmJLR0QA/wD/AP+gvaeT
 
 
 NOTIFIER = Path.home() / "Library" / "Application Support" / "book2audio" / "book2audio.app"
+LAUNCH_AGENT = Path.home() / "Library" / "LaunchAgents" / "com.book2audio.resume.plist"
+
+
+def relaunch_command() -> list[str] | None:
+    """The command that started this program, to start it again the same way at the next login."""
+    first = Path(sys.argv[0]).resolve() if sys.argv and sys.argv[0] not in ("", "-c", "-m") else None
+    if first is None or not first.is_file():
+        return None
+    if first.suffix == ".py":                        # uv run book2audio.py: uv finds its libraries again
+        uv = shutil.which("uv")
+        return [uv, "run", str(first), *sys.argv[1:]] if uv else [sys.executable, str(first), *sys.argv[1:]]
+    if os.access(first, os.X_OK):                    # the installed `book2audio` command
+        return [str(first), *sys.argv[1:]]
+    return [sys.executable, str(first), *sys.argv[1:]]
+
+
+def resume_at_login(on: bool) -> None:
+    """While books wait in the queue, book2audio starts again by itself at the next login, after
+    a power cut or a restart, and carries on reading, without opening the page. Taken away once the
+    queue is finished or stopped. Never an error: without it, the queue only waits to be started."""
+    if sys.platform != "darwin":
+        return
+    try:
+        if not on:
+            LAUNCH_AGENT.unlink(missing_ok=True)
+            return
+        command = relaunch_command()
+        if not command:
+            return
+        import plistlib
+        LAUNCH_AGENT.parent.mkdir(parents=True, exist_ok=True)
+        logs = Path.home() / "Library" / "Logs" / "book2audio.log"
+        tmp = LAUNCH_AGENT.with_suffix(".tmp")
+        tmp.write_bytes(plistlib.dumps({
+            "Label": "com.book2audio.resume", "ProgramArguments": command, "RunAtLoad": True,
+            "WorkingDirectory": os.getcwd(), "StandardOutPath": str(logs), "StandardErrorPath": str(logs),
+            "EnvironmentVariables": {"BOOK2AUDIO_RESTARTED": "queue", "PATH": os.environ.get("PATH", "/usr/bin:/bin")},
+        }))
+        tmp.replace(LAUNCH_AGENT)                    # written only: launchd reads it at the next login, not now
+    except OSError:
+        pass
 
 
 def notify(message: str) -> None:
@@ -3684,9 +3949,10 @@ def serve_ui(args, port: int = 8765, open_browser: bool = True) -> int:
     if not isinstance(items, list):                  # a file of another shape (edited, or from another version): set aside
         items = []
     items = [q for q in items if isinstance(q, dict) and all(isinstance(q.get(k), str) for k in ("id", "title", "epub", "out", "status"))]
+    interrupted = False
     for item in items:
-        if item.get("status") == "running":          # interrupted last time
-            item["status"] = "waiting"
+        if item.get("status") == "running":          # interrupted last time: a crash, a power cut, a restart
+            item["status"], interrupted = "waiting", True
 
     def save_queue() -> None:
         QUEUE_FILE.parent.mkdir(parents=True, exist_ok=True)
@@ -4000,6 +4266,7 @@ def serve_ui(args, port: int = 8765, open_browser: bool = True) -> int:
                     self.reply({"ok": True})
                 elif self.path == "/stop":
                     state.stop = True
+                    resume_at_login(False)           # stopped on purpose: not to be started again at login
                     self.reply({"ok": True})
                 elif self.path == "/folder":
                     wanted = (json.loads(body) if body else {}).get("id")
@@ -4011,6 +4278,7 @@ def serve_ui(args, port: int = 8765, open_browser: bool = True) -> int:
                     self.reply({"ok": True})
                 elif self.path == "/quit":
                     state.stop = True
+                    resume_at_login(False)
                     jobs.put(None)
                     self.reply({"ok": True})
                 elif self.path == "/restart":
@@ -4035,6 +4303,7 @@ def serve_ui(args, port: int = 8765, open_browser: bool = True) -> int:
 
     def run_queue() -> None:
         """Read the waiting books one after the other, in the order of the list."""
+        resume_at_login(True)
         while not state.stop:
             with lock:
                 item = next((q for q in items if q["status"] == "waiting"), None)
@@ -4052,7 +4321,7 @@ def serve_ui(args, port: int = 8765, open_browser: bool = True) -> int:
             try:
                 book = open_book(Path(item["epub"]), args.min_chars)
                 opts = options(item)
-                run_book(book, item["chapters"], language_for(book, opts), opts, Path(item["out"]))
+                note = "\n".join(run_book(book, item["chapters"], language_for(book, opts), opts, Path(item["out"])) or [])
             except (Stopped, KeyboardInterrupt):
                 status = "waiting"                   # its position is kept: it goes on from there next time
                 raise
@@ -4065,6 +4334,7 @@ def serve_ui(args, port: int = 8765, open_browser: bool = True) -> int:
                     save_queue()
             notify(f"{item['title']} is ready to listen to." if status == "done" else f"{item['title']} could not be finished.")
         if not state.stop:
+            resume_at_login(False)
             state.log("The queue is finished.")
 
     url = f"http://127.0.0.1:{port}/"
@@ -4085,8 +4355,11 @@ def serve_ui(args, port: int = 8765, open_browser: bool = True) -> int:
     print(f"book2audio is running at {url}  (close this window or press Ctrl+C to quit)")
     if open_browser and not restarted:
         webbrowser.open(url)
-    if restarted == "queue":                         # it was reading when asked to restart: carry on
+    if restarted == "queue" or interrupted and any(q["status"] == "waiting" for q in items):
+        # it was reading when asked to restart, or when the Mac or the program stopped: carry on
         state.running, state.stop, state.kind = True, False, "Getting ready"
+        if interrupted and restarted != "queue":
+            state.log("The reading had been interrupted: it carries on where it stopped.")
         jobs.put({"kind": "queue"})
 
     # The voice model runs here, in the main thread: the web server only hands over jobs.
@@ -4112,6 +4385,7 @@ def serve_ui(args, port: int = 8765, open_browser: bool = True) -> int:
             state.log("Stopped. The samples already made are kept." if job["kind"] == "voices"
                       else "Stopped. Everything read so far is kept: resume the queue to continue.")
         except KeyboardInterrupt:
+            resume_at_login(False)                   # Ctrl+C: stopped on purpose
             raise
         except BaseException as e:
             state.error = f"{type(e).__name__}: {e}" if not isinstance(e, SystemExit) else str(e)

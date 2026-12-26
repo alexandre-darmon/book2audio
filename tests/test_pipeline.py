@@ -6,6 +6,7 @@ import re
 import subprocess
 import sys
 import threading
+import time
 import zipfile
 from pathlib import Path
 
@@ -675,3 +676,193 @@ def test_run_book_remembers_the_load_time_in_the_sandbox(tmp_path, voices):
     b.run_book(book, [1], "fr", make_args(no_m4b=True), tmp_path / "out")
     assert "pocket" in json.loads(b.LOAD_FILE.read_text())
     assert not b.SPEEDS_FILE.exists()                # a few seconds of audio say nothing about this Mac's speed
+
+
+# --------------------------------------------------------------------------
+# A night without anyone watching: a voice that fails, a full disk, a broken copy
+# --------------------------------------------------------------------------
+class PickyVoice(FakeVoice):
+    """Cannot read any text holding one of its bad words: as a model choking on one odd sentence."""
+
+    def __init__(self, bad=("Xyzzy",), **kw):
+        super().__init__(**kw)
+        self.bad, self.tries = bad, []
+
+    def say(self, text):
+        self.tries.append(text)
+        if any(w in text for w in self.bad):
+            raise ValueError("cannot read this")
+        return super().say(text)
+
+
+def test_a_sentence_the_voice_cannot_read_is_left_out_not_the_passage(sandbox):
+    voice = PickyVoice()
+    audio = b.say_safely(voice, "Il partit tôt. Xyzzy cria. Puis il revint.")
+    assert voice.said == ["Il partit tôt.", "Puis il revint."]
+    assert len(audio) == len(FakeVoice().say("Il partit tôt.")) + len(FakeVoice().say("Puis il revint."))
+    assert any("Xyzzy" in m for m in sandbox.logs)
+
+
+def test_a_voice_that_fails_once_is_tried_again():
+    class Flaky(FakeVoice):
+        def say(self, text):
+            if not getattr(self, "failed", False):
+                self.failed = True
+                raise RuntimeError("worker stopped")
+            return super().say(text)
+    voice = Flaky()
+    assert b.say_safely(voice, "Une phrase.") is not None and voice.said == ["Une phrase."]
+
+
+def test_stop_is_never_taken_for_a_failure():
+    with pytest.raises(b.Stopped):
+        b.say_safely(FakeVoice(stop_at=1), "Une phrase. Une autre.")
+
+
+def test_a_passage_the_voice_cannot_read_does_not_stop_the_chapter(tmp_path, sandbox):
+    script = script_of()
+    script[2] = ("Xyzzy", 0.4)
+    b.SKIPPED.clear()
+    pcm = tmp_path / "ch.pcm"
+    voice = PickyVoice()
+    total, _, rate = b.render_chapter(voice, script, pcm)
+    assert voice.said == [t for t, _ in script if t != "Xyzzy"]
+    assert b.SKIPPED == ["Xyzzy"]
+    # its pause is still there, so the next paragraph does not run into the one before
+    expected = sum(len(FakeVoice().say(t)) for t, _ in script if t != "Xyzzy") + sum(int(p * RATE) for _, p in script)
+    assert pcm.stat().st_size == 2 * expected
+    assert json.loads(pcm.with_suffix(".json").read_text())["done"] == len(script)
+
+
+def test_a_voice_that_reads_nothing_stops_the_book(tmp_path):
+    script = script_of()
+    with pytest.raises(RuntimeError, match="3 passages in a row"):
+        b.render_chapter(PickyVoice(bad=("",)), script, tmp_path / "ch.pcm")
+    with pytest.raises(RuntimeError, match="in a row"):            # a short chapter where nothing at all could be read
+        b.render_chapter(PickyVoice(bad=("",)), script[:1], tmp_path / "short.pcm")
+
+
+def test_a_book_with_a_passage_left_out_says_so(tmp_path, voices, sandbox, monkeypatch):
+    book = make_epub(tmp_path / "book.epub", TITLES)
+    monkeypatch.setattr(b, "make_synth", lambda args, language: PickyVoice(bad=("La lettre",)))
+    notes = b.run_book(book, [1, 2, 3], "fr", make_args(), tmp_path / "out")
+    assert notes == ["1 passage the voice could not read was left out."]
+    assert (tmp_path / "out" / "Le Livre.m4b").exists()
+
+
+def test_a_failing_book_still_gets_the_chapters_already_read(tmp_path, voices, sandbox, monkeypatch):
+    book = make_epub(tmp_path / "book.epub", TITLES)
+    out = tmp_path / "out"
+    class Broken(FakeVoice):                         # reads the first chapter, then nothing at all
+        def say(self, text):
+            self.broken = getattr(self, "broken", False) or "La lettre" in text
+            if self.broken:
+                raise ValueError("the voice is broken")
+            return super().say(text)
+    monkeypatch.setattr(b, "make_synth", lambda args, language: Broken())
+    with pytest.raises(RuntimeError, match="in a row"):
+        b.run_book(book, [1, 2, 3], "fr", make_args(), out)
+    assert (out / "01 - Le départ.m4a").exists()
+    assert [m["title"] for m in m4b_chapters(out / "Le Livre.m4b")] == ["Le départ"]
+
+
+def test_a_good_audiobook_is_never_replaced_by_a_broken_one(tmp_path):
+    target = tmp_path / "Livre.m4b"
+    target.write_bytes(b"the good one")
+    book = b.Book("Livre", "Auteur", "fr", [])
+    with pytest.raises((subprocess.CalledProcessError, RuntimeError)):
+        b.build_m4b([("Un", tmp_path / "missing.m4a")], target, book)
+    assert target.read_bytes() == b"the good one"
+    assert not list(tmp_path.glob(".tmp-*"))
+
+
+def test_not_enough_space_is_said_before_reading(tmp_path, voices, sandbox, monkeypatch):
+    book = make_epub(tmp_path / "book.epub", TITLES)
+    monkeypatch.setattr(b.shutil, "disk_usage", lambda p: argparse.Namespace(total=10**12, used=0, free=50_000_000))
+    with pytest.raises(SystemExit, match="Not enough free space on the disk: this book needs about"):
+        b.run_book(book, [1, 2, 3], "fr", make_args(), tmp_path / "out")
+    assert not voices.made                           # no voice loaded for nothing
+
+
+def test_space_needed_counts_the_files_the_raw_audio_and_the_audiobook():
+    hour = 15 * 3600                                 # an hour of reading, in characters
+    need = b.space_needed(10 * hour, hour, 10 * hour, "m4a", True)
+    assert need == 10 * 3600 * 8000 + 3600 * 48000 + 10 * 3600 * 8000 + 200_000_000
+    assert b.size_text(1_520_000_000) == "1.5 GB" and b.size_text(12_345_678) == "12 MB"
+
+
+def test_a_full_disk_is_said_plainly(tmp_path, voices, sandbox, monkeypatch):
+    book = make_epub(tmp_path / "book.epub", TITLES)
+    def full(*a, **k):
+        raise OSError(28, "No space left on device")
+    monkeypatch.setattr(b, "encode", full)
+    with pytest.raises(SystemExit, match="The disk is full"):
+        b.run_book(book, [1, 2, 3], "fr", make_args(), tmp_path / "out")
+
+
+def test_a_failed_icloud_copy_does_not_fail_the_book(tmp_path, voices, sandbox, monkeypatch):
+    book = make_epub(tmp_path / "book.epub", TITLES)
+    b.ICLOUD.mkdir(parents=True)
+    def broken(src, dst):
+        Path(dst).write_bytes(b"half")
+        raise OSError(5, "Input/output error")
+    monkeypatch.setattr(b.shutil, "copyfile", broken)
+    notes = b.run_book(book, [1], "fr", make_args(iphone=True), tmp_path / "out")
+    assert notes == ["Not copied to iCloud Drive: the copy failed. The audiobook is in its folder on this Mac."]
+    assert not list((b.ICLOUD / "Audiobooks").iterdir())          # no half-copied file for the iPhone
+    assert (tmp_path / "out" / "Le Livre.m4b").exists()
+
+
+# --------------------------------------------------------------------------
+# A voice in its own process: it stops, or it stops answering
+# --------------------------------------------------------------------------
+WORKER = r"""
+import json, os, sys, time, struct
+mode = sys.argv[1]
+count = os.path.join(sys.argv[2], "starts")
+starts = int(open(count).read()) + 1 if os.path.exists(count) else 1
+open(count, "w").write(str(starts))
+out = sys.stdout.buffer
+out.write(b'{"rate": 8000}\n'); out.flush()
+for line in sys.stdin:
+    text = json.loads(line)["text"]
+    if text == "crash" and starts == 1:
+        os._exit(1)
+    if text == "hang" and starts == 1:
+        time.sleep(60)
+    out.write((json.dumps({"samples": 4}) + "\n").encode()); out.write(struct.pack("<4f", .1, .2, .3, .4)); out.flush()
+"""
+
+
+class LocalWorker(b.WorkerSynth):
+    def _command(self):
+        return [sys.executable, "-u", str(self._script), *self._argv]
+
+
+def worker(tmp_path, mode):
+    return LocalWorker("Fake TTS", "fake|{voice}", WORKER, [], [mode, str(tmp_path), "v"])
+
+
+def test_a_voice_process_that_stopped_is_started_again(tmp_path, sandbox):
+    w = worker(tmp_path, "x")
+    try:
+        assert list(w.say("Bonjour")) == pytest.approx([.1, .2, .3, .4])
+        with pytest.raises(RuntimeError, match="stopped"):
+            w.say("crash")
+        assert list(w.say("Encore")) == pytest.approx([.1, .2, .3, .4])   # started again, at the next passage
+        assert (tmp_path / "starts").read_text() == "2"
+        assert any("starting it again" in m for m in sandbox.logs)
+    finally:
+        w.close()
+
+
+def test_a_voice_process_that_hangs_is_given_up_on(tmp_path, monkeypatch):
+    monkeypatch.setattr(b, "WORKER_TIMEOUT", 1)
+    w = worker(tmp_path, "x")
+    try:
+        started = time.monotonic()
+        audio = b.say_safely(w, "hang")             # hangs, is stopped after its time, then read by a new process
+        assert time.monotonic() - started < 20
+        assert list(audio) == pytest.approx([.1, .2, .3, .4])
+    finally:
+        w.close()
