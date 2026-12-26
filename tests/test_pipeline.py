@@ -86,6 +86,7 @@ def sandbox(tmp_path, monkeypatch):
     monkeypatch.setattr(b, "SPEEDS_FILE", home / "Audiobooks" / ".speeds.json")
     monkeypatch.setattr(b, "LOAD_FILE", home / "Audiobooks" / ".load_times.json")
     monkeypatch.setattr(b, "QUEUE_FILE", home / "Audiobooks" / ".queue.json")
+    monkeypatch.setattr(b, "TIMINGS_FILE", home / "Audiobooks" / ".timings.json")
     monkeypatch.setattr(b, "ICLOUD", home / "Library/Mobile Documents/com~apple~CloudDocs")
     monkeypatch.setattr(b, "_ffmpeg", [FFMPEG])
     monkeypatch.setattr(b, "_synth_cache", {})
@@ -533,7 +534,11 @@ def test_whole_book_to_m4b(tmp_path, voices, sandbox, cover_png):
     assert len(sandbox.plans) == 1
     assert [(c["n"], c["title"], c["chars"], c["done"]) for c in sandbox.plans[0]] == \
         [(n, t, book.chapters[n - 1].chars, False) for n, t in enumerate(TITLES, 1)]
-    assert sandbox.chapters == [(1, False), (1, True), (2, False), (2, True), (3, False), (3, True)]
+    # a chapter is encoded while the next one is read, so it is finished once that one has started
+    events = sandbox.chapters
+    assert sorted(events) == [(1, False), (1, True), (2, False), (2, True), (3, False), (3, True)]
+    assert [n for n, done in events if not done] == [1, 2, 3] and [n for n, done in events if done] == [1, 2, 3]
+    assert all(events.index((n, False)) < events.index((n, True)) for n in (1, 2, 3))
     assert sandbox.steps[-1][3] == 100
     assert any("Audiobook written" in m and "3 of 3" in m for m in sandbox.logs)
 
@@ -976,3 +981,123 @@ def test_the_space_of_a_chapter_begun_is_not_asked_again(tmp_path, voices, sandb
     full = b.space_needed(sum(b.script_chars(b.build_script(book.chapters[1], True, "fr")) for _ in [0]),
                           b.script_chars(b.build_script(book.chapters[1], True, "fr")), book.chapters[1].chars, "m4a", False)
     assert asked[-1] == full - 1_000_000
+
+
+# --------------------------------------------------------------------------
+# Faster: where the time goes, and encoding while the next chapter is read
+# --------------------------------------------------------------------------
+def test_where_the_time_goes_is_said_and_kept(tmp_path, voices, sandbox):
+    book = make_epub(tmp_path / "book.epub", TITLES)
+    b.run_book(book, [1, 2, 3], "fr", make_args(), tmp_path / "out")
+    said = next(m for m in sandbox.logs if m.startswith("Where the time went: "))
+    assert "encoding runs while the next chapter is read" in said
+    kept = json.loads(b.TIMINGS_FILE.read_text())["pocket"]
+    assert len(kept) == 1 and {"total", "audio", "voice", "encode", "m4b"} <= set(kept[0])
+    for _ in range(25):                              # only the last readings are kept
+        b.save_timings("pocket", 1, 1)
+    assert len(json.loads(b.TIMINGS_FILE.read_text())["pocket"]) == 20
+
+
+def test_timings_summary():
+    t = b.Timings()
+    t.add("voice", 90)
+    t.add("encode", 30)
+    t.add("level", 0.1)                              # too small to say
+    assert t.summary(100) == "Where the time went: voice 2 min (90%), encoding 30 s, encoding runs while the next chapter is read."
+    assert b.Timings().summary(10) == ""
+
+
+def test_the_voice_does_not_wait_for_encoding(tmp_path, voices, sandbox, monkeypatch):
+    book = make_epub(tmp_path / "book.epub", TITLES)
+    events = []
+    slow = threading.Event()
+    real_encode, real_render = b.encode, b.render_chapter
+
+    def encode(pcm, rate, target, tags):
+        events.append(("encode starts", tags["track"]))
+        if tags["track"] == "1":
+            slow.wait(10)                            # held until the second chapter has been read
+        real_encode(pcm, rate, target, tags)
+        events.append(("encoded", tags["track"]))
+
+    def render(synth, script, pcm, tracker=None, resume=True, between=None):
+        events.append(("read", pcm.name))
+        result = real_render(synth, script, pcm, tracker, resume, between)
+        if pcm.name == ".tmp-02.pcm":
+            slow.set()
+        return result
+    monkeypatch.setattr(b, "encode", encode)
+    monkeypatch.setattr(b, "render_chapter", render)
+    b.run_book(book, [1, 2, 3], "fr", make_args(), tmp_path / "out")
+    assert events.index(("read", ".tmp-02.pcm")) < events.index(("encoded", "1"))
+    assert [e for e in events if e[0] == "encoded"] == [("encoded", "1"), ("encoded", "2"), ("encoded", "3")]
+    assert len(list((tmp_path / "out").glob("*.m4a"))) == 3
+
+
+def test_stop_while_reading_still_writes_the_chapter_before(tmp_path, voices, sandbox, monkeypatch):
+    book = make_epub(tmp_path / "book.epub", TITLES)
+    out = tmp_path / "out"
+    real_encode = b.encode
+
+    def slow_encode(*a):
+        time.sleep(0.3)                              # still encoding when Stop comes
+        real_encode(*a)
+    monkeypatch.setattr(b, "encode", slow_encode)
+    script = b.build_script(book.chapters[0], True, "fr")
+    voices.stop_at = len(script) + 2                 # chapter 1 is read, then Stop in chapter 2
+    with pytest.raises(b.Stopped):
+        b.run_book(book, [1, 2, 3], "fr", make_args(), out)
+    assert (out / "01 - Le départ.m4a").exists()
+    assert not list(out.glob(".tmp-01*"))
+
+
+def test_an_encoding_error_is_not_lost(tmp_path, voices, sandbox, monkeypatch):
+    book = make_epub(tmp_path / "book.epub", TITLES)
+    def broken(pcm, rate, target, tags):
+        raise subprocess.CalledProcessError(1, ["ffmpeg"])
+    monkeypatch.setattr(b, "encode", broken)
+    with pytest.raises(subprocess.CalledProcessError):
+        b.run_book(book, [1, 2], "fr", make_args(), tmp_path / "out")
+
+
+def test_the_page_stays_on_the_chapter_being_read_when_the_one_before_is_written():
+    report = b.WebReport()
+    report.segments = [{"n": 1, "p": 99}, {"n": 2, "p": 0}]
+    report.chapter(2)
+    report.progress(3, 10, 1.0)
+    report.chapter(1, finished=True)
+    assert report.now == 2 and report.i == 3
+    assert [s["p"] for s in report.segments] == [100, 30]
+
+
+def test_a_failed_encoding_stops_the_reading_at_once(tmp_path, voices, sandbox, monkeypatch):
+    book = make_epub(tmp_path / "book.epub", TITLES)
+    def full(pcm, rate, target, tags):
+        raise OSError(28, "No space left on device")
+    monkeypatch.setattr(b, "encode", full)
+    with pytest.raises(SystemExit, match="The disk is full"):
+        b.run_book(book, [1, 2, 3], "fr", make_args(), tmp_path / "out")
+    said = voices.made[0][0].said
+    script = b.build_script(book.chapters[1], True, "fr")
+    assert len(said) < len(b.build_script(book.chapters[0], True, "fr")) + len(script)   # chapter 2 not read to its end
+
+
+def test_a_chapter_written_is_said_finished_while_the_next_is_read(tmp_path, voices, sandbox):
+    book = make_epub(tmp_path / "book.epub", TITLES)
+    b.run_book(book, [1, 2], "fr", make_args(), tmp_path / "out")
+    # chapter 1 is written in a moment: it is said finished well before chapter 2 ends
+    progress_before_1_done = sandbox.chapters.index((1, True))
+    assert sandbox.chapters[:progress_before_1_done + 1][-1] == (1, True) and (2, False) in sandbox.chapters[:progress_before_1_done]
+
+
+def test_after_stop_the_chapter_written_meanwhile_is_said_finished(tmp_path, voices, sandbox, monkeypatch):
+    book = make_epub(tmp_path / "book.epub", TITLES)
+    real_encode = b.encode
+    def slow_encode(*a):
+        time.sleep(0.3)
+        real_encode(*a)
+    monkeypatch.setattr(b, "encode", slow_encode)
+    voices.stop_at = len(b.build_script(book.chapters[0], True, "fr")) + 2
+    with pytest.raises(b.Stopped):
+        b.run_book(book, [1, 2, 3], "fr", make_args(), tmp_path / "out")
+    assert (1, True) in sandbox.chapters
