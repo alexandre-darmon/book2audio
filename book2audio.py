@@ -2196,7 +2196,9 @@ def worker_synth(model: str, language: str, voice: str | None) -> WorkerSynth:
     if model == "pocket":
         name, default_voice = POCKET.get(short) or POCKET["en"]
         voice = voice or default_voice
-        return WorkerSynth("Pocket TTS", "pocket|" + name + "|{voice}", POCKET_WORKER, ["pocket-tts"], [name, voice])
+        # tokenizers 1.x dropped get_vocab_size, which pocket-tts 4.0.1 still calls while allowing any later version
+        return WorkerSynth("Pocket TTS", "pocket|" + name + "|{voice}", POCKET_WORKER, ["pocket-tts", "tokenizers<1"],
+                           [name, voice])
     voice = voice or KYUTAI_VOICES.get(short) or KYUTAI_VOICES["en"]
     return WorkerSynth("Kyutai TTS", "kyutai|{voice}", KYUTAI_WORKER, ["moshi_mlx==0.2.12", "numpy", "sentencepiece"],
                        [short, voice])
