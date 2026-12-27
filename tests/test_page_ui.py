@@ -220,17 +220,28 @@ SCRIPT_TEXTS = [
     "Waiting", "Reading now", "Ready", "Failed", "Start reading", "Resume reading", "Open folder", "Remove",
     "Move up", "Move down", "Drag to change the order. The book being read stays where it is.",
     "1 book waiting", "3 books waiting", "2 of 4 chapters", "Everything in the queue has been read.",
+    "Whole queue: about 5 h 20 min left (done around 23:40)", "Whole queue: about 27 h 10 min left (done tomorrow around 03:10)",
+    "Whole queue: about 60 h 00 min left (done in 3 days)", "1 book waiting, about 45 min of reading",
+    "3 books waiting, about 5 h 20 min of reading",
     "Copied to iCloud Drive. On your iPhone: Files, iCloud Drive, Audiobooks, then open the .m4b file in an audiobook player.",
     "The audiobook is the .m4b file in its folder.",
+    "This audiobook could not be played here. Open its folder to find the .m4b file.", "No audio yet for this book.",
     # tabs and the drop zone
     "Add another ebook", "Reading 3 books...", "Reading la maison.pdf...",
     "3 books to set up. Each one goes into the queue when you click Create the audiobook; the reading starts with the first.",
     "2 books to set up. Each one goes into the queue when you click Add to the queue.",
     # the book panel
-    "Create the audiobook", "Add to the queue", "Hide options", "Change", "To record", "done", "front matter",
+    "Create the audiobook", "Add to the queue", "Hide options", "Change", "To record", "done", "front matter", "other voice",
+    "Some chapters were made with another voice. With this voice the book is read again, and the old chapters go to the Trash.",
+    "Read again with this voice: the chapters made with the previous voice were moved to the Trash.",
+    "Another voice was used before: 2 chapters moved to the Trash, the book is read again from the start.",
+    "Another voice was used before: 1 chapter moved to the Trash, the book is read again from the start.",
     "4 chapters, 2.5 h of audio.", "1 chapter, 12 min of audio.", " About 3 h to create on this Mac with this model.",
     " Its speed on this Mac is not known yet: run a comparison to measure it.", " Tick at least one chapter.",
+    " That is more than a night.", "Read with Fast (Kokoro) instead: about 4.2 h.",
+    " It carries on over the next nights: stop it in the morning and start it again in the evening, it resumes where it was.",
     ", French according to the book", "Jeanne Exemple, saved in ~/Audiobooks/La Maison du quai",
+    "Series: Fondation, volume 2", "Series: Fondation",
     # the reading panel
     "Working", "Stopped on an error", "Show details", "Hide details", "Book 2 of 3", "Getting ready", "Preview",
     "Comparing models", "Creating voice samples", "Creating a voice sample", "finishing", "estimating the time left...",
@@ -266,6 +277,21 @@ def test_button_labels_are_french(text):
 
 
 @needs_node
+@pytest.mark.parametrize("text, label, expected", [("Play the audiobook", False, "Écouter le livre audio"),
+                                                   ("Play Le Quai", True, "Écouter Le Quai"), ("Chapter", False, "Chapitre"),
+                                                   ("Starts again where you stopped listening.", False, "Reprend là où vous vous étiez arrêté.")])
+def test_the_player_of_a_finished_book_is_french(text, label, expected):
+    assert fr(text, label) == expected
+
+
+@needs_node
+def test_the_series_is_said_in_french():
+    assert fr("Series: Fondation, volume 1.5") == "Série : Fondation, tome 1,5"
+    assert fr("Series: Le Volume, volume 2") == "Série : Le Volume, tome 2"
+    assert fr("Series: Fondation") == "Série : Fondation"
+
+
+@needs_node
 def test_label_rules_leave_page_text_alone():
     # "Play ..." is a button's spoken name; a chapter or a sentence on the page that starts with Play stays as it is
     assert fr("Play it again, Sam") == "Play it again, Sam"
@@ -280,6 +306,21 @@ def test_numbers_and_spaces_follow_french_use():
     # the spaces around a sentence join it to the one before: they are kept
     assert fr(" Tick at least one chapter.") == " Cochez au moins un chapitre."
     assert fr("  Queue\n") == "  File d'attente\n"
+
+
+@needs_node
+def test_the_time_of_the_whole_queue_is_french():
+    assert fr("Whole queue: about 5 h 20 min left (done tomorrow around 03:10)") == "Toute la file : encore environ 5 h 20 min (fin demain vers 03:10)"
+    assert fr("Whole queue: about 45 min left (done around 23:40)") == "Toute la file : encore environ 45 min (fin vers 23:40)"
+    assert fr("Whole queue: about 60 h 00 min left (done in 3 days)") == "Toute la file : encore environ 60 h 00 min (fin dans 3 jours)"
+    assert fr("1 book waiting, about 45 min of reading") == "1 livre en attente, environ 45 min de lecture"
+    assert fr("3 books waiting, about 5 h 20 min of reading") == "3 livres en attente, environ 5 h 20 min de lecture"
+
+
+@needs_node
+def test_the_quicker_model_is_french():
+    assert fr("Read with Fast (Kokoro) instead: about 4.2 h.") == "Lire avec Rapide (Kokoro) à la place : environ 4,2 h."
+    assert fr(" That is more than a night.") == " C'est plus d'une nuit."
 
 
 @needs_node
@@ -417,6 +458,8 @@ def test_several_books_in_a_browser_in_french(server):
             errors = []
             page.on("pageerror", lambda e: errors.append(str(e)))
             page.on("console", lambda m: errors.append(m.text) if m.type == "error" else None)
+            asked = []                                  # the page tells the server its language, for the notifications
+            page.on("request", lambda r: asked.append(r.url))
             page.goto(url)
             expect = sync_api.expect
             expect(page.locator("#drop strong")).to_have_text("Déposez un livre numérique ici, ou cliquez pour en choisir un")
@@ -494,7 +537,143 @@ def test_several_books_in_a_browser_in_french(server):
             body = page.locator("main").inner_text()
             for english in ("Waiting", "Reading now", "Move up", "Move down", "Remove", "Open folder", "Add another ebook", "Start reading"):
                 assert english not in body, english
+            # the time of the whole queue: none here while reading (the fake reading tells no time), in French once paused
+            note = page.locator("#qnote").inner_text()
+            assert note == "" or note.startswith("Toute la file"), note
+            urllib.request.urlopen(urllib.request.Request(url + "/stop", data=b"{}", method="POST"), timeout=5)
+            expect(page.locator("#qnote")).to_have_text(re.compile(r"^3 livres en attente, environ \d.* de lecture$"), timeout=10000)
             assert not errors, errors
+            assert any(u.endswith("/status?lang=fr") for u in asked)
+
+            # in English, the page says so too
+            english = browser.new_context(locale="en-US").new_page()
+            with english.expect_request(lambda r: "/status?" in r.url) as polled:
+                english.goto(url)
+            assert polled.value.url.endswith("/status?lang=en")
+        finally:
+            browser.close()
+
+
+def test_two_books_with_the_same_title_show_two_folders(server, tmp_path):
+    import pdf_fixtures
+    sync_api = playwright_api()
+    url = server[0]
+    books = []
+    for who in ("Anne A", "Bruno B"):
+        path = tmp_path / f"{who[0]}.pdf"
+        pdf_fixtures.make(str(path), outline=True, title="Tome 1", author=who)
+        books.append(str(path))
+    with sync_api.sync_playwright() as p:
+        browser = launch_browser(p)
+        try:
+            page = browser.new_context(locale="fr-FR").new_page()
+            page.goto(url)
+            expect = sync_api.expect
+            page.set_input_files("#file", books)
+            tabs = page.locator("#tabs button")
+            expect(page.locator("#tabs button:not([disabled])")).to_have_count(2, timeout=20000)
+            expect(page.locator("#meta")).to_have_text("Anne A, enregistré dans ~/Audiobooks/Tome 1")
+            expect(page.locator("#series")).to_be_hidden()            # a PDF has no series
+            tabs.nth(1).click()
+            expect(page.locator("#meta")).to_have_text("Bruno B, enregistré dans ~/Audiobooks/Tome 1 - Bruno B")
+        finally:
+            browser.close()
+
+def test_the_series_shows_under_the_title(server, tmp_path):
+    from test_server import epub_bytes
+    sync_api = playwright_api()
+    path = tmp_path / "fondation.epub"
+    path.write_bytes(epub_bytes(title="Fondation et Empire", extra_meta='<meta name="calibre:series" content="Fondation"/>'
+                                                                      '<meta name="calibre:series_index" content="2.0"/>'))
+    with sync_api.sync_playwright() as p:
+        browser = launch_browser(p)
+        try:
+            page = browser.new_context(locale="fr-FR").new_page()
+            page.goto(server[0])
+            page.set_input_files("#file", [str(path)])
+            sync_api.expect(page.locator("#series")).to_have_text("Série : Fondation, tome 2", timeout=20000)
+            sync_api.expect(page.locator("#title")).to_have_text("Fondation et Empire")
+        finally:
+            browser.close()
+
+
+def test_a_chapter_made_at_another_speed_is_not_done(server, tmp_path):
+    # the page cannot choose the speed (--speed on the command line): the server's verdict decides, not the page's own guess
+    import pdf_fixtures
+    sync_api = playwright_api()
+    path = tmp_path / "vite.pdf"
+    pdf_fixtures.make(str(path), outline=True, title="Vite")
+    book = b.open_book(path, 500)
+    out = b.default_out(book)
+    out.mkdir(parents=True)
+    b.claim_folder(out, book)
+    names = [b.chapter_target(out, n, book.chapters[n - 1], "m4a").name for n in (1, 2)]
+    for name in names:
+        (out / name).write_bytes(b"x")
+    alba = {"model": "pocket", "voice": "alba", "lang": "fr-fr", "speed": 1.0, "lang_code": ""}     # fr-FR: the same
+    b.save_made_with(out, {names[0]: alba, names[1]: {**alba, "speed": 1.2}})
+    with sync_api.sync_playwright() as p:
+        browser = launch_browser(p)
+        try:
+            page = browser.new_context(locale="fr-FR").new_page()
+            page.goto(server[0])
+            expect = sync_api.expect
+            page.set_input_files("#file", [str(path)])
+            expect(page.locator("#title")).to_have_text("Vite", timeout=20000)
+            page.locator("#change").click()
+            page.select_option("#lang", "fr")
+            page.select_option("#model", "pocket")
+            page.locator('#voices .v[data-id="alba"]').click()
+            rows = page.locator("#chapters .ch")
+            expect(rows.nth(0).locator(".tagk")).to_have_text("fait")
+            expect(rows.nth(0).locator("input")).not_to_be_checked()
+            expect(rows.nth(1).locator(".tagk")).to_have_text("autre voix")
+            expect(rows.nth(1).locator("input")).to_be_checked()
+            expect(page.locator("#again")).to_be_visible()
+        finally:
+            browser.close()
+
+
+def test_chapters_made_with_another_voice_are_read_again(server, tmp_path):
+    import pdf_fixtures
+    sync_api = playwright_api()
+    url = server[0]
+    path = tmp_path / "relu.pdf"
+    pdf_fixtures.make(str(path), outline=True, title="Relu")
+    book = b.open_book(path, 500)
+    out = b.default_out(book)
+    out.mkdir(parents=True)
+    b.claim_folder(out, book)                        # its folder: fake chapter files carry no tags to tell whose they are
+    names = [b.chapter_target(out, n, book.chapters[n - 1], "m4a").name for n in (1, 2)]
+    for name in names:
+        (out / name).write_bytes(b"x")
+    alba = {"model": "pocket", "voice": "alba", "lang": "fr", "speed": 1.0, "lang_code": ""}
+    b.save_made_with(out, dict.fromkeys(names, alba))
+    with sync_api.sync_playwright() as p:
+        browser = launch_browser(p)
+        try:
+            page = browser.new_context(locale="fr-FR").new_page()
+            page.goto(url)
+            expect = sync_api.expect
+            page.set_input_files("#file", [str(path)])
+            expect(page.locator("#title")).to_have_text("Relu", timeout=20000)
+            page.locator("#change").click()             # the options: language, model, voice
+            page.select_option("#lang", "fr")
+            page.select_option("#model", "pocket")
+            expect(page.locator("#voices .v.sel")).to_have_attribute("data-id", "estelle")
+            rows = page.locator("#chapters .ch")
+            for k in (0, 1):                             # made with Alba: read again with Estelle
+                expect(rows.nth(k).locator(".tagk")).to_have_text("autre voix")
+                expect(rows.nth(k).locator("input")).to_be_checked()
+            expect(page.locator("#again")).to_be_visible()
+            expect(page.locator("#again")).to_have_text(fr("Some chapters were made with another voice. With this voice the book is read again, "
+                                                           "and the old chapters go to the Trash."))
+            page.locator('#voices .v[data-id="alba"]').click()     # the voice they were made with: done
+            for k in (0, 1):
+                expect(rows.nth(k).locator(".tagk")).to_have_text("fait")
+                expect(rows.nth(k).locator("input")).not_to_be_checked()
+            expect(rows.nth(2).locator("input")).to_be_checked()
+            expect(page.locator("#again")).to_be_hidden()
         finally:
             browser.close()
 
@@ -506,7 +685,263 @@ def test_night_messages_are_french():
              "1 passage the voice could not read was left out.", "4 passages the voice could not read were left out.",
              "Failed: Not enough free space on the disk: this book needs about 1.2 GB, and 350 MB are free. Free up some space, then start again.",
              "Failed: The voice could not read 3 passages in a row. Start the queue again; if it fails at the same place, try another voice or model."]
+    texts += [getattr(b, name) for name in FAILURES]
     out = french_of(texts)
     assert all(f != t for t, f in zip(texts, out)), out
     assert out[3] == "Un passage que la voix n'a pas su lire a été omis."
     assert "1,2 Go" in out[5] and "350 Mo" in out[5] and out[5].startswith("Échec : Pas assez de place")
+
+
+FAILURES = ["NO_MEMORY", "NO_NETWORK", "VOICE_DID_NOT_START", "VOICE_STUCK", "NO_FFMPEG", "BOOK_UNREADABLE", "BOOK_GONE",
+            "SOMETHING_WENT_WRONG", "NO_TEXT"]
+
+
+@needs_node
+@pytest.mark.parametrize("name", FAILURES)
+def test_failure_messages_are_french(name):
+    # in the queue as "Failed: ...", and alone under "Stopped on an error"
+    text = getattr(b, name)
+    assert not still_english(text)
+    assert not still_english("Failed: " + text)
+
+
+def test_every_failure_constant_is_found():
+    # each plain answer of plain_failure is a WORDS key, word for word: a new English text cannot lose its French
+    import inspect
+    returned = set(re.findall(r"\b([A-Z][A-Z_]{3,})\b", inspect.getsource(b.plain_failure))) - {"ENOSPC", "EDQUOT"}
+    assert returned <= set(FAILURES) | {"DISK_FULL"}, returned
+    for name in returned | set(FAILURES):
+        assert json.dumps(getattr(b, name), ensure_ascii=False) + ":" in SCRIPT, name
+
+
+def test_every_message_a_book_can_stop_with_is_in_french():
+    # what sys.exit() or SystemExit() says becomes the queue's note, "Failed: ...": never left in English
+    import ast
+    import inspect
+    samples = {"path.name": "Livre.epub", "path.suffix": ".azw3", "self.label": "Kyutai TTS", "size_text(need)": "2.1 GB",
+               "size_text(free)": "0.4 GB", "hint": "", "result.stderr[-500:]": "", "type(e).__name__": "ValueError",
+               "str(e)[:120]": "bad header", "e": "bad header"}
+    command_line = {"args.book", "args.chapters", "len(book.chapters)", "port"}   # said in the terminal, never in the page
+
+    def texts(node):
+        if isinstance(node, ast.IfExp):
+            return texts(node.body) + texts(node.orelse)
+        if isinstance(node, ast.Constant):
+            return [node.value] if isinstance(node.value, str) else []
+        if isinstance(node, ast.JoinedStr):
+            holes = [ast.unparse(v.value) for v in node.values if not isinstance(v, ast.Constant)]
+            if set(holes) & command_line:
+                return []
+            assert set(holes) <= set(samples), f"give a sample for {set(holes) - set(samples)}"
+            return ["".join(v.value if isinstance(v, ast.Constant) else samples[ast.unparse(v.value)] for v in node.values)]
+        return []
+    found = [t for n in ast.walk(ast.parse(inspect.getsource(b))) if isinstance(n, ast.Call) and n.args
+             and ast.unparse(n.func) in ("sys.exit", "SystemExit") for t in texts(n.args[0])]
+    assert "Kyutai TTS needs uv to install itself (https://docs.astral.sh/uv/)." in found and len(found) >= 12
+    alone = french_of(found)
+    assert not [t for t, f in zip(found, alone) if f == t]
+    assert french_of(["Failed: " + t for t in found]) == ["Échec : " + f for f in alone]
+
+
+def test_a_failed_book_shows_what_to_do_and_keeps_the_detail(server):
+    sync_api = playwright_api()
+    detail = "RuntimeError: [metal::malloc] Attempting to allocate 9000000000 bytes"
+
+    def with_a_failed_book(route):                     # the queue as the server would send it after the failure
+        reply = status(server[0])
+        reply["queue"] = [{"id": "x1", "title": "Le Livre", "status": "error", "note": b.NO_MEMORY, "detail": detail,
+                           "cover": False, "iphone": False, "chapters": 3, "done": 1}]
+        route.fulfill(json=reply)
+    with sync_api.sync_playwright() as p:
+        browser = launch_browser(p)
+        try:
+            page = browser.new_context(locale="fr-FR").new_page()
+            page.route("**/status?*", with_a_failed_book)     # the page tells its language: /status?lang=fr
+            page.goto(server[0])
+            what = page.locator("#qlist .q .note")           # the status of a failed book takes the look of a note
+            sync_api.expect(what).to_have_text(re.compile(r"^Échec : Ce Mac a manqué de mémoire"), timeout=10000)
+            assert what.get_attribute("title") == detail    # the cause, in English, when the failure is hovered
+        finally:
+            browser.close()
+
+
+def test_a_finished_book_plays_in_the_page(server, tmp_path, monkeypatch):
+    import imageio_ffmpeg
+    import pdf_fixtures
+    sync_api = playwright_api()
+    url = server[0]
+    ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
+
+    def read_quickly(book, selection, language, args, out_dir):     # two short real chapters, joined as the reading does
+        files = []
+        for n in selection:
+            target = b.chapter_target(out_dir, n, book.chapters[n - 1], "m4a")
+            subprocess.run([ffmpeg, "-v", "error", "-y", "-f", "lavfi", "-i", f"sine=frequency={300 + 100 * n}:duration=1.5",
+                            "-c:a", "aac", str(target)], check=True)
+            files.append((book.chapters[n - 1].title, target))
+        b.build_m4b(files, out_dir / b.m4b_name(book.title, out_dir), book)
+        return []
+    monkeypatch.setattr(b, "run_book", read_quickly)
+
+    def post(path, data=None, headers=None, raw=None):
+        body = raw if raw is not None else json.dumps(data or {}).encode()
+        return json.loads(urllib.request.urlopen(urllib.request.Request(url + path, data=body, headers=headers or {}), timeout=20).read())
+    post("/stop")
+    for q in status(url)["queue"]:                       # the books of the tests before: only this one is read
+        post("/queue/remove", {"id": q["id"]})
+    path = tmp_path / "listen.pdf"
+    pdf_fixtures.make(str(path), outline=True, chapters=2, title="Listen")      # an English word: the title stays as it is
+    shown = post("/open", headers={"X-Name": "listen.pdf"}, raw=path.read_bytes())
+    post("/queue/add", {"id": shown["id"], "chapters": [1, 2]})
+    post("/queue/start")
+    for _ in range(200):
+        row = next(iter(status(url)["queue"]), {})
+        if row.get("status") in ("done", "error"):
+            break
+        time.sleep(0.05)
+    assert row["status"] == "done" and row["listen"], row
+    with sync_api.sync_playwright() as p:
+        browser = launch_browser(p)
+        try:
+            page = browser.new_context(locale="fr-FR").new_page()
+            errors = []
+            page.on("pageerror", lambda e: errors.append(str(e)))
+            page.goto(url)
+            if not page.evaluate("""new Audio().canPlayType('audio/mp4; codecs="mp4a.40.2"')"""):
+                skip_or_fail("this Chromium cannot play AAC")
+            expect = sync_api.expect
+            play = page.locator("#qlist .q .play")
+            expect(play).to_have_text("Écouter le livre audio", timeout=10000)
+            assert play.get_attribute("aria-label").startswith("Écouter ")
+            play.click()
+            expect(page.locator("#listen")).to_be_visible()
+            expect(page.locator("#ltitle")).to_have_text("Listen")
+            expect(page.locator("#lnote")).to_have_text("Reprend là où vous vous étiez arrêté.")
+            expect(page.locator("#lchap option")).to_have_count(2)
+            assert "/audio?id=" in page.evaluate("$('lplayer').src")
+            page.wait_for_function("$('lplayer').readyState >= 1")
+
+            # chapter 2: the player goes to where it starts in the .m4b
+            second = float(page.locator("#lchap option").nth(1).get_attribute("value"))
+            assert second == pytest.approx(1.5, abs=0.15)
+            page.select_option("#lchap", index=1)
+            page.wait_for_function(f"Math.abs($('lplayer').currentTime - {second}) < 0.6")
+            page.wait_for_function("localStorage.getItem('book2audio.listen.' + listenId)")   # kept, to start there next time
+
+            # the queue is drawn again on every poll: the player is not
+            page.evaluate("window.kept = $('lplayer')")
+            for _ in range(2):
+                with page.expect_response(lambda r: "/status?" in r.url):
+                    page.evaluate("poll()")
+            assert page.evaluate("$('lplayer') === window.kept && $('lplayer').src.includes('/audio?id=')")
+            assert page.evaluate("$('lplayer').currentTime") > 1          # still in chapter 2, or at its end
+            expect(page.locator("#listen")).to_be_visible()
+
+            # the book removed from the queue: its player goes with it
+            page.locator("#qlist .q .rm").click()
+            expect(page.locator("#listen")).to_be_hidden()
+            assert not errors, errors
+        finally:
+            browser.close()
+
+
+def test_the_offer_of_a_quicker_model_holds_while_a_book_is_read(server, tmp_path, monkeypatch):
+    # the page asks for the status every second while a book is read: the offer must not be drawn again each time
+    import pdf_fixtures
+    sync_api = playwright_api()
+    url, books, read = server
+    monkeypatch.setattr(b, "_machine", {"chip": "Apple M1", "memory_gb": 8, "cores": 8, "apple_silicon": True})
+    speeds = tmp_path / "speeds.json"
+    speeds.write_text(json.dumps({"voxtral-4bit": 0.001, "voxtral": 0.001, "pocket": 0.001, "kokoro": 1000}))
+    monkeypatch.setattr(b, "SPEEDS_FILE", speeds)
+    path = tmp_path / "nuit.pdf"
+    pdf_fixtures.make(str(path), outline=True, title="Nuit")
+
+    def post(path, data=None, headers=None, raw=None):
+        body = raw if raw is not None else json.dumps(data or {}).encode()
+        return json.loads(urllib.request.urlopen(urllib.request.Request(url + path, data=body, headers=headers or {}), timeout=20).read())
+    post("/stop")
+    for q in status(url)["queue"]:
+        post("/queue/remove", {"id": q["id"]})
+    shown = post("/open", headers={"X-Name": "un.pdf", "X-Background": "1"}, raw=Path(books[0]).read_bytes())
+    post("/queue/add", {"id": shown["id"], "chapters": [1]})
+    post("/queue/start")
+    with sync_api.sync_playwright() as p:
+        browser = launch_browser(p)
+        try:
+            page = browser.new_context(locale="fr-FR").new_page()
+            errors = []
+            page.on("pageerror", lambda e: errors.append(str(e)))
+            page.goto(url)
+            expect = sync_api.expect
+            page.wait_for_function("Object.keys(speeds).length > 0")
+            assert status(url)["running"]
+            page.set_input_files("#file", [str(path)])
+            expect(page.locator("#title")).to_have_text("Nuit", timeout=20000)
+            page.locator("#change").click()
+            page.select_option("#lang", "fr")
+            offer = page.locator("#summary button")
+            expect(offer).to_have_count(1)
+            offer.focus()
+            button = page.evaluate_handle("document.querySelector('#summary button')")
+            page.wait_for_timeout(2500)                  # two polls at least
+            assert status(url)["running"]
+            assert page.evaluate("b => b.isConnected && document.activeElement === b", button)
+            box = offer.bounding_box()                   # a click held across a poll still lands
+            page.mouse.move(box["x"] + 5, box["y"] + 5)
+            page.mouse.down()
+            page.wait_for_timeout(1200)
+            page.mouse.up()
+            assert page.locator("#model").input_value() == "kokoro"
+            assert not errors, errors
+        finally:
+            browser.close()
+            post("/stop")
+            for q in status(url)["queue"]:
+                post("/queue/remove", {"id": q["id"]})
+
+
+def test_a_book_longer_than_a_night_offers_a_quicker_model(server, tmp_path, monkeypatch):
+    import pdf_fixtures
+    sync_api = playwright_api()
+    url = server[0]
+    # an 8 GB Mac where only Kokoro is fast: whatever the length of the book, Pocket and Voxtral take more than a night
+    monkeypatch.setattr(b, "_machine", {"chip": "Apple M1", "memory_gb": 8, "cores": 8, "apple_silicon": True})
+    speeds = tmp_path / "speeds.json"
+    speeds.write_text(json.dumps({"voxtral-4bit": 0.001, "voxtral": 0.001, "pocket": 0.001, "kokoro": 1000}))
+    monkeypatch.setattr(b, "SPEEDS_FILE", speeds)
+    path = tmp_path / "nuit.pdf"
+    pdf_fixtures.make(str(path), outline=True, title="Nuit")
+    with sync_api.sync_playwright() as p:
+        browser = launch_browser(p)
+        try:
+            page = browser.new_context(locale="fr-FR").new_page()
+            errors = []
+            page.on("pageerror", lambda e: errors.append(str(e)))
+            page.goto(url)
+            expect = sync_api.expect
+            page.wait_for_function("Object.keys(speeds).length > 0")
+            page.set_input_files("#file", [str(path)])
+            expect(page.locator("#title")).to_have_text("Nuit", timeout=20000)
+            page.locator("#change").click()
+            page.select_option("#lang", "fr")
+            expect(page.locator("#planmodel")).to_contain_text("Pocket")       # the recommended model stays the default
+            summary = page.locator("#summary")
+            expect(summary).to_contain_text("C'est plus d'une nuit.")
+            offer = summary.locator("button")
+            expect(offer).to_contain_text("Lire avec Rapide (Kokoro) à la place : environ")
+            offer.click()
+            assert page.locator("#model").input_value() == "kokoro"
+            expect(page.locator("#planmodel")).to_contain_text("Kokoro")
+            expect(summary.locator("button")).to_have_count(0)
+            expect(summary).not_to_contain_text("plus d'une nuit")
+
+            # a chapter already made: no offer, one book stays in one voice
+            page.select_option("#model", "pocket")
+            expect(summary.locator("button")).to_have_count(1)
+            page.evaluate("book.chapters[0].done = true; countSelected()")
+            expect(summary.locator("button")).to_have_count(0)
+            expect(summary).to_contain_text("nuits suivantes")
+            assert not errors, errors
+        finally:
+            browser.close()

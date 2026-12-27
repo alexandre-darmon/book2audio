@@ -6,19 +6,25 @@ The [README](../README.md) is the short version. This page holds the rest.
 
 Copyright pages, tables of contents and the like are left unticked. The page tells you how long the audio is and about how long it will take to create with the chosen model.
 
-Books are read one after the other, in the order of the list, chapters in order. The queue is saved on disk (`~/Audiobooks/.queue.json`) at every change.
+Books are read one after the other, in the order of the list, chapters in order. The queue is saved on disk (`~/Audiobooks/.queue.json`) at every change. Under the list, the queue shows how long the books waiting should take, and while one is read, when the whole queue should be done. It gets more precise as the current book is read. No time is shown for a model whose speed on this Mac is not known yet.
 
 **Several books at once.** Drop or choose several files together: each one gets a tab. Set up the first one and click **Create the audiobook**: the reading starts, and the next tab opens. Each other book joins the queue with its own **Add to the queue** click; **Close** leaves a book out. Your choices on a tab are kept while you look at another one.
+
+**Listen in the page.** A finished book (or a failed one with chapters already read) has **Play the audiobook** in the queue. The player opens under the list: choose a chapter to go to it, and next time the book starts again where you stopped listening. Without a `.m4b` (WAV or MP3 output), the chapter files play one after the other. Safari and Chrome play the `.m4b`; if the browser cannot, open the book's folder.
 
 **Order of the queue.** Drag a waiting book up or down the list, or use **Move up** and **Move down**. The book being read, and the finished ones, stay where they are; the next book read is the first one waiting.
 
 The voice model downloads once, the first time you use it. After that, models are loaded from the copy on your Mac in `~/.cache/huggingface`, without contacting Hugging Face.
 
-Audio files go to `~/Audiobooks/<book title>/`, from the page and from the command line alike (`-o` picks another folder).
+Audio files go to `~/Audiobooks/<book title>/`, from the page and from the command line alike (`-o` picks another folder). If another book with the same title is already there (two "Tome 1"), the new one goes to `~/Audiobooks/<book title> - <author>/`, and its audiobook file is named the same way, so neither replaces the other, in iCloud Drive either. A book already started always carries on in its own folder.
+
+A book read again carries on only with the same voice. Each finished chapter is recorded with the model, voice, language and speed that made it (in the hidden file `.made-with.json` of the book's folder). If another voice or model is chosen, the page marks those chapters "other voice" and ticks them. When the reading starts with another voice, model or speed (`--speed`), the old chapters and their audiobook go to the Trash and the whole book is read again, so one audiobook never mixes two voices. To keep both versions, rename the book's folder first. Chapters made before this record existed are kept as they are.
 
 While a book is being read, the page shows the percentage done and the time left, and the Mac is kept awake. Keep the lid open and the charger plugged in: nothing can keep a Mac awake with its lid closed. On battery, book2audio reminds you of this when the reading starts.
 
 A finished chapter is turned into its audio file while the voice already reads the next one, so the voice never waits. At the end of each book, the log says where the time went (loading the voice, the voice itself, levelling, writing, encoding, the audiobook file), and the last readings' measures are kept in `~/Audiobooks/.timings.json`, by model: they show what is worth speeding up on this Mac.
+
+When the whole queue is finished, a notification says how many books are ready and how many failed (only the books read since the queue was started; the last book's own notification is folded into it). A single book keeps its own notification. Notifications follow the language of the page, or of your Mac when no page has been opened.
 
 **Pause** stops after the current passage. You can pause at any time, and a crash or a reboot loses nothing: the queue is kept, and the position inside the current chapter is saved after every passage.
 
@@ -26,7 +32,7 @@ If the reading is cut by something else (a crash, a power cut, a restart of the 
 
 A night is not lost to one odd sentence: a passage the voice cannot read is tried again, then sentence by sentence, and only what cannot be read is left out (the queue says how many passages). If the voice can read nothing three passages in a row, the book stops there, as failed, and the next one starts. Pocket TTS and Kyutai run in a process of their own: if it stops, it is started again; if it stops answering, it is stopped after a few minutes and started again.
 
-A book that fails is marked as failed and the next one starts; its audiobook is still built with the chapters already read. The `.m4b` audiobook of a book is rebuilt at the end of each run with every chapter finished so far, and a good one is only ever replaced by a complete one. Before reading, book2audio checks that the disk has room for the book; a disk that fills up anyway is said plainly, and everything read so far is kept. If the copy to iCloud Drive fails, the book is still ready on this Mac, and the queue says so.
+A book that fails is marked as failed and the next one starts; its audiobook is still built with the chapters already read. The queue says in plain words what went wrong and what to do (out of memory, no internet for the first download of a model, a voice that would not start or kept getting stuck, a damaged or protected book file, ffmpeg missing). The technical detail appears when you hover over the failure, and is in the log: under Show details while it runs, and in `~/Library/Logs/book2audio.log`. The `.m4b` audiobook of a book is rebuilt at the end of each run with every chapter finished so far, and a good one is only ever replaced by a complete one. Its tags carry the series (as show, grouping "Name #2" and episode id, which Audiobookshelf and most players read), the volume number, the summary and the year of publication when the EPUB has them; Calibre's placeholders (series index 1.0 on every book, the unknown date 0101) are ignored. A PDF gives only its title and author. Before reading, book2audio checks that the disk has room for the book; a disk that fills up anyway is said plainly, and everything read so far is kept. If the copy to iCloud Drive fails, the book is still ready on this Mac, and the queue says so.
 
 To remove it: `uv tool uninstall book2audio` and delete `~/Applications/book2audio.app`. Audio files stay in `~/Audiobooks`, models in `~/.cache/huggingface`.
 
@@ -92,6 +98,8 @@ On a MacBook Pro M1 with 8 GB, the smallest Mac it was tried on, book2audio pick
 | French, Voxtral 4-bit chosen by hand | Voxtral 4-bit | 0.4x |
 
 Below 1x, a book takes longer to create than to listen to: a 10 hour French book needs 13 to 17 hours on that Mac, so let it run overnight. It can be stopped and resumed. Kyutai TTS is not measured yet.
+
+The page uses these speeds for its estimate under the chapters: the M1 figures on a Mac with 8 GB, the M6 figures above that. Every reading longer than two minutes, and every comparison, measures this Mac and moves its speed halfway towards the new figure, so one slow night does not spoil it (`~/Audiobooks/.speeds.json`). When the book should take more than 10 hours, the page says so and, if no chapter is made yet, offers the best model that would finish it in one night, with its own time. It never switches by itself: the model it recommends reads better.
 
 Run it on your own Mac:
 

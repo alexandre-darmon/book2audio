@@ -33,7 +33,7 @@ Next time, open **book2audio** from the Applications folder inside your home fol
 2. Keep the whole book, or untick chapters.
 3. Click **Create the audiobook** and wait for the reading to end.
 
-The audiobook is one `.m4b` file with chapters and the book's cover, in `~/Audiobooks`. Reading can be paused and resumed at any time. After a crash, a power cut or a restart, it carries on by itself where it stopped.
+The audiobook is one `.m4b` file with chapters and the book's cover, in `~/Audiobooks`. The series, volume number, summary and year of an EPUB (or of an AZW3 or MOBI once converted) go into its tags, so audiobook players can group the volumes; a PDF gives only its title and author. Reading can be paused and resumed at any time. After a crash, a power cut or a restart, it carries on by itself where it stopped. Resuming keeps the chapters made with the same voice; choosing another voice, model or speed reads the whole book again and moves the old chapters to the Trash (rename the book's folder first to keep both).
 
 ## On your iPhone
 
@@ -42,9 +42,13 @@ Leave "Also send it to my iPhone (iCloud Drive)" ticked. The audiobook appears i
 ## Good to know
 
 - **Languages.** French and English are the ones tested. Nine others are offered: Spanish, German, Italian, Portuguese, Dutch, Hindi, Arabic, Japanese and Chinese.
-- **Speed.** On a MacBook Pro M6 with 32 GB, a French book is created 2.7 times faster than it is listened to. On a MacBook Pro M1 with 8 GB, it takes longer than listening: let it run overnight.
+- **Speed.** On a MacBook Pro M6 with 32 GB, a French book is created 2.7 times faster than it is listened to. On a MacBook Pro M1 with 8 GB, it takes longer than listening: let it run overnight. The page shows how long the book should take on your Mac before it starts; when that is more than a night, it offers a faster model with its own time, in one click.
 - **Voices.** Click "Change" to hear each voice and pick another one, or to record your own (experimental).
 - **Interface.** In French when your browser is in French, in English otherwise.
+- **Queue time.** Under the queue, how long the books waiting should take, and when the whole queue should be done.
+- **Listen in the page.** A finished book has **Play the audiobook** in the queue: choose a chapter, and it starts again where you stopped listening.
+- **When a book fails.** The queue says in plain words what went wrong and what to do; the next book starts meanwhile.
+- **Notifications.** On the Mac, one when each book is done, and one at the end of the queue saying how many books are ready and how many failed, in the language of the page or of your Mac.
 - **Licences.** The code is MIT. The default voice model, Voxtral, is for non-commercial use (CC BY-NC 4.0).
 
 Voices, models, measured speeds, reading rules, PDF files and the command line are in the [guide](docs/guide.md). What comes next is in the [roadmap](ROADMAP.md).
