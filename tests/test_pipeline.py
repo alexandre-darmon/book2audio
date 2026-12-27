@@ -974,10 +974,11 @@ def test_a_stopped_voice_takes_its_children_with_it(tmp_path, monkeypatch):
         while time.monotonic() < deadline:
             try:
                 os.kill(child, 0)
-            except ProcessLookupError:
-                break
-            if Path(f"/proc/{child}/stat").exists() and Path(f"/proc/{child}/stat").read_text().split()[2] == "Z":
-                break                                # killed, waiting for its parent to collect it
+                stat = Path(f"/proc/{child}/stat")   # Linux only
+                if stat.exists() and stat.read_text().split()[2] == "Z":
+                    break                            # killed, waiting for its parent to collect it
+            except (ProcessLookupError, FileNotFoundError):
+                break                                # gone, perhaps between two of the lines above
             time.sleep(0.05)
         else:
             pytest.fail("the model process was left running")
@@ -1178,6 +1179,14 @@ def test_after_stop_the_chapter_written_meanwhile_is_said_finished(tmp_path, voi
     with pytest.raises(b.Stopped):
         b.run_book(book, [1, 2, 3], "fr", make_args(), tmp_path / "out")
     assert (1, True) in sandbox.chapters
+
+
+def test_pocket_keeps_a_tokenizers_it_can_start_with(monkeypatch):
+    """pocket-tts accepts any recent tokenizers, but 1.x removed a method it calls: the voice then never started."""
+    asked = {}
+    monkeypatch.setattr(b, "WorkerSynth", lambda label, key, worker, packages, argv: asked.update(packages=packages))
+    b.worker_synth("pocket", "fr", None)
+    assert asked["packages"] == ["pocket-tts", "tokenizers<1"]
 
 
 # --------------------------------------------------------------------------
