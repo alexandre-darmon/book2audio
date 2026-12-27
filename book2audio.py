@@ -362,7 +362,18 @@ def _html_to_paragraphs(html: bytes, anchors: list[str] = ()) -> tuple[str | Non
         for br in heading.find_all("br"):            # "Chapitre 1<br/>Le départ": two lines of the title
             br.replace_with("\n\n")
     heading = body.find(["h1", "h2", "h3"])
-    heading_text = _title_lines(re.split(r"\n\s*\n", re.sub(f"{SPLIT}\\d+{SPLIT}", "", heading.get_text(" ")))) if heading else None
+    heading_text = _title_lines(re.split(r"\n\s*\n", re.sub(f"{SPLIT}\\d+{SPLIT}", "", _heading_words(heading)))) if heading else None
+    # A heading that is only a number, below a chapter's full title ("1", "2"... between the scenes
+    # of "Chapitre 3. Le départ"), marks a new scene: a pause, not "Un", "Deux" read aloud. Under a
+    # bare "Chapitre" or "Livre I", or at the title's own level, the number is the chapter's: it stays.
+    level = int(heading.name[1]) if heading else 0
+    lines = [l for l in re.split(r"\n\s*\n", _heading_words(heading)) if re.search(r"\w", l)] if heading else []
+    bare = len(lines) < 2 and (not lines or _label_line(lines[0].strip()) or re.match(rf"\s*(?:{_PARTS})\b", lines[0], re.I))
+    if heading is not None and not bare:
+        for tag in heading.find_all_next(["h1", "h2", "h3", "h4", "h5", "h6"]):
+            if int(tag.name[1]) > level and re.fullmatch(r"\s*\d{1,3}\s*\.?\s*", tag.get_text()) \
+                    and not tag.find(attrs={"id": lambda v: v in anchors}) and tag.get("id") not in anchors:
+                tag.replace_with(f"\n\n{SCENE_BREAK}\n\n")
     for br in body.find_all("br"):
         br.replace_with("\n")
     for tag in body.find_all(BLOCKS):
@@ -370,6 +381,18 @@ def _html_to_paragraphs(html: bytes, anchors: list[str] = ()) -> tuple[str | Non
         tag.append("\n\n")
     paragraphs = [_clean(p) for p in re.split(r"\n\s*\n", body.get_text())]
     return heading_text or None, [p for p in paragraphs if p]
+
+
+def _heading_words(heading) -> str:
+    """A heading's text. Pieces set apart by the book's styling are kept apart ("1" "Le départ"),
+    except a drop cap: "<span>L</span><span>e</span> départ" is "Le départ"."""
+    out = ""
+    for piece in heading.find_all(string=True):
+        if out[-1:].isupper() and (len(out) == 1 or not out[-2].isalnum()) and piece[:1].islower():
+            out += piece                             # the big first letter, then the rest of its word
+        else:
+            out += " " + piece if out and not out[-1:].isspace() and not piece[:1].isspace() else piece
+    return out
 
 
 def _title_lines(lines: list[str]) -> str:
@@ -390,6 +413,9 @@ def _label_line(line: str) -> bool:
     return len(line) <= 40 and not re.search(r"[!?…»”]$", line) and (
         bool(re.search(r"\d", line)) or roman(line.strip(" .")) is not None
         or bool(re.search(rf"\b(?:{_PARTS})\b", line, re.I)) or line.isupper())
+
+
+_OPENERS = r"prologue|épilogue|epilogue|interlude|prélude|prelude|préface|preface|postface|introduction|avant-propos|foreword|afterword"
 
 
 def _strip_title(title: str, paragraphs: list[str]) -> tuple[str, list[str]]:
@@ -423,6 +449,11 @@ def _strip_title(title: str, paragraphs: list[str]) -> tuple[str, list[str]]:
                     return _title_lines([*before, title]), paragraphs[j + k:]
                 if not before or all(re.match(r"\s*[«“\"]", l) or not re.search(r"[.!?…]$", l) for l in before) \
                         and any(re.match(r"\s*[«“\"]", l) for l in before):
+                    first_line, last_line = part[0].strip(), part[-1].strip(" .")
+                    if k > 1 and not re.search(r"[.:;!?—–]", title) and roman(last_line) is None and not last_line.isdigit() \
+                            and (re.fullmatch(_OPENERS, first_line, re.I) or re.match(rf"(?:{_PARTS})\b", first_line, re.I)
+                                 or re.search(r"\d", first_line) or roman(first_line.strip(" .")) is not None):
+                        title = _title_lines(part)   # "Prologue Le maître..." in the contents: the heading's lines are clearer
                     return title, paragraphs[:j] + paragraphs[j + k:]   # an epigraph above the heading stays
                 return title, paragraphs
     if lines and re.fullmatch(r"[\dIVXLC]{1,6}\.?", lines[0].strip()) and _words(lines[0]) in wanted.split():
@@ -516,8 +547,7 @@ def read_epub(path: Path, min_chars: int = 500) -> Book:
                 cover = b""
         labels = _toc_labels(z, manifest, base)
 
-        chapters: list[Chapter] = []
-        carried = ""                                 # a title with no text of its own ("Première partie"), said with the next one
+        parsed = []                                  # each file of the book, in reading order
         for ref in opf.findall(".//{*}spine/{*}itemref"):
             item = by_id.get(ref.get("idref"))
             if not item or "html" not in item.get("media-type", ""):
@@ -531,6 +561,18 @@ def read_epub(path: Path, min_chars: int = 500) -> Book:
                 heading, paragraphs = _html_to_paragraphs(z.read(doc), [a for a, _ in inside])
             except KeyError:
                 continue
+            parsed.append((entries, inside, heading, paragraphs))
+        # A table of contents that lists only a few of the chapters ("Prologue" alone, and the book
+        # has forty files that each open on their own heading): those headings are the chapters.
+        def chapter_heading(heading: str | None) -> bool:
+            return bool(heading) and not re.fullmatch(r"\s*(?:\d{1,3}|[IVXL]{1,6})\s*\.?\s*", heading)
+
+        headed = sum(1 for entries, _, heading, _ in parsed if chapter_heading(heading) and not entries)
+        sparse = bool(labels) and sum(1 for entries, *_ in parsed if entries) <= 2 and headed >= 3
+
+        chapters: list[Chapter] = []
+        carried = ""                                 # a title with no text of its own ("Première partie"), said with the next one
+        for entries, inside, heading, paragraphs in parsed:
             whole = next((label for a, label in entries if not a), None)
             marks = {int(p.strip(SPLIT)) for p in paragraphs if p.startswith(SPLIT) and p.endswith(SPLIT)}
             if inside and not whole and 0 not in marks:
@@ -561,7 +603,9 @@ def read_epub(path: Path, min_chars: int = 500) -> Book:
                     # A file missing from the table of contents is the continuation of the previous
                     # chapter (publishers often split long chapters), unless that one is a page
                     # outside the story or only a title is waiting for its text.
-                    if labels and chapters and not carried and not FRONT_MATTER.match(_title_key(chapters[-1].title)):
+                    if labels and chapters and not carried and not FRONT_MATTER.match(_title_key(chapters[-1].title)) \
+                            and not (sparse and i == 0 and chapter_heading(heading)
+                                     and _words(heading).startswith(_words(text[0]) or "-")):   # the file opens on it
                         chapters[-1].paragraphs += text
                         continue
                 title = label or (heading if i == 0 and not inside else None)
@@ -2276,13 +2320,19 @@ def keep_chapters(chapters: list[Chapter], min_chars: int) -> list[Chapter]:
     copyright), but never a short chapter of the story itself: a prologue, a letter, an epilogue."""
     def words(c: Chapter) -> bool:
         return bool(re.search(r"[^\W\d_]", "".join(c.paragraphs)))
-    long = [i for i, c in enumerate(chapters) if c.chars >= min_chars]
+    def story(c: Chapter) -> bool:
+        """Long enough, and not the title, copyright and dedication pages run together: once the
+        publisher's lines and the short ones around them are set aside, too little is left."""
+        if c.named or c.chars < min_chars or not PUBLISHER.search(" ".join(c.paragraphs)):
+            return c.chars >= min_chars
+        return sum(len(p) for p in c.paragraphs if len(p) >= 120 and not PUBLISHER.search(p)) >= min_chars
+    long = [i for i, c in enumerate(chapters) if story(c)]
     if not long:                                     # poems, short stories: every piece is short, but not the book
         kept = [c for c in chapters if words(c) and not is_front_matter(c) and not PUBLISHER.search(" ".join(c.paragraphs))]
         return kept if sum(c.chars for c in kept) >= min_chars else []
     first, last = long[0], long[-1]
     return [c for i, c in enumerate(chapters)
-            if c.chars >= min_chars or c.chars and words(c)
+            if story(c) or c.chars and words(c)
             and (first < i < last or c.named and c.chars >= min(150, min_chars) and not is_front_matter(c)
                  and not PUBLISHER.search(" ".join(c.paragraphs)))]
 

@@ -554,3 +554,100 @@ def test_second_review_left_alone(text):
 def test_roman_parts_of_a_title_are_said_as_numbers():
     assert b.spoken_title("Première partie. I") == "Première partie. Un"
     assert b.spoken_title("I. Le départ") == "Un. Le départ"
+
+
+# ---- A table of contents that lists only the prologue (a Calibre conversion) ----
+
+def sparse_book(tmp_path, as_ncx=True, anchor=False):
+    files = {
+        "front.xhtml": '<html><body><p class="auteur">Jeanne Exemple</p><p>Le Quai</p><p>Titre original : The Quay</p>'
+                       '<p>Copyright © Jeanne Exemple 2013</p><p>ISBN : 978-2-0000-0000-0</p>'
+                       + "<p>Ce roman est dédié à tous ceux qui attendent sur les quais, longtemps, sans savoir.</p>" * 4 + "</body></html>",
+        "c0.xhtml": '<html><body><h2 id="toc_2">Prologue<br/><br/><span>L</span><span>e</span><span> </span><span>maître du quai</span></h2>'
+                    f'<h3>1</h3>{TEXT}<h3>2</h3>{TEXT}</body></html>',
+    }
+    titles = [("Chapitre premier", "Le départ"), ("Interlude", "La lettre"), ("Chapitre 2", "Le fleuve"), ("Épilogue", "Les ailes")]
+    for k, (a, t) in enumerate(titles, 1):
+        files[f"c{k}.xhtml"] = f'<html><body><h2>{a}<br/>{t}</h2><h3>1</h3>{TEXT}<h3>2</h3>{TEXT}</body></html>'
+    link = "c0.xhtml#toc_2" if anchor else "c0.xhtml"
+    return book_with(tmp_path, files, [(link, "Prologue Le maître du quai")], ncx=as_ncx)
+
+
+@pytest.mark.parametrize("as_ncx, anchor", [(True, False), (True, True), (False, False)])
+def test_chapters_left_out_of_the_contents_are_found_by_their_headings(tmp_path, as_ncx, anchor):
+    book = sparse_book(tmp_path, as_ncx, anchor)
+    assert [c.title for c in book.chapters] == ["Prologue. Le maître du quai", "Chapitre premier. Le départ",
+                                                "Interlude. La lettre", "Chapitre 2. Le fleuve", "Épilogue. Les ailes"]
+
+
+def test_scene_numbers_are_pauses_not_words(tmp_path):
+    book = sparse_book(tmp_path)
+    for chapter in book.chapters:
+        assert chapter.paragraphs[0] != "1" and "1" not in chapter.paragraphs and "2" not in chapter.paragraphs
+        assert chapter.paragraphs.count(b.SCENE_BREAK) == 1          # before "2"; the "1" under the title is dropped
+
+
+def test_title_and_copyright_pages_run_together_are_not_read(tmp_path):
+    book = sparse_book(tmp_path)
+    assert not any("Copyright" in p for c in book.chapters for p in c.paragraphs)
+
+
+def test_a_drop_cap_does_not_split_the_first_word_of_a_heading():
+    heading, _ = b._html_to_paragraphs('<html><body><h2>Prologue<br/><span>L</span><span>e</span> maître</h2></body></html>'.encode())
+    assert heading == "Prologue. Le maître"
+
+
+def test_a_contents_listing_every_chapter_still_joins_the_parts_of_a_long_chapter(tmp_path):
+    # a long chapter split into files, the next ones without a heading: one chapter, as before
+    files = {"a1.xhtml": f"<html><body><h2>Un</h2>{TEXT}</body></html>", "a2.xhtml": f"<html><body>{TEXT}</body></html>",
+             "b1.xhtml": f"<html><body><h2>Deux</h2>{TEXT}</body></html>", "b2.xhtml": f"<html><body><h3>Une lettre</h3>{TEXT}</body></html>"}
+    book = book_with(tmp_path, files, [("a1.xhtml", "Un"), ("b1.xhtml", "Deux")])
+    assert [c.title for c in book.chapters] == ["Un", "Deux"]
+
+
+def test_a_chapter_numbered_by_its_heading_keeps_its_number(tmp_path):
+    files = {f"c{k}.xhtml": f"<html><body><h2>{k}</h2>{TEXT}</body></html>" for k in (1, 2, 3)}
+    book = book_with(tmp_path, files, [])
+    assert [c.title for c in book.chapters] == ["1", "2", "3"]
+
+
+@pytest.mark.parametrize("opener", ["<h2>{s}</h2>", "<h3>Lundi {s} mai</h3>", "<h2>Section {s}</h2>"])
+def test_a_complete_contents_is_not_taken_for_a_sparse_one(tmp_path, opener):
+    files, links = {}, []
+    for c in range(1, 4):
+        files[f"c{c}.xhtml"] = f"<html><body><h1>Chapitre {c}</h1>{TEXT}</body></html>"
+        links.append((f"c{c}.xhtml", f"Chapitre {c}"))
+        for s in range(2, 5):
+            files[f"c{c}s{s}.xhtml"] = f"<html><body>{opener.format(s=s)}{TEXT}</body></html>"
+    assert [c.title for c in book_with(tmp_path, files, links).chapters] == ["Chapitre 1", "Chapitre 2", "Chapitre 3"]
+
+
+def test_numbers_that_are_the_chapters_own_are_kept(tmp_path):
+    files = {"a.xhtml": f"<html><body><h1>Odes</h1><h3>I</h3>{TEXT}<h3>II</h3>{TEXT}</body></html>",
+             "b.xhtml": f"<html><body><h1>Livre I</h1><h2>1</h2>{TEXT}<h2>2</h2>{TEXT}</body></html>",
+             "c.xhtml": f"<html><body><h2>Chapitre</h2><h2>3</h2>{TEXT}</body></html>"}
+    book = book_with(tmp_path, files, [("a.xhtml", "Odes"), ("b.xhtml", "Livre I"), ("c.xhtml", "Chapitre 3")])
+    odes, livre, chapitre = book.chapters
+    assert "II" in odes.paragraphs and "2" in livre.paragraphs and chapitre.title == "Chapitre 3"
+
+
+@pytest.mark.parametrize("heading, label", [("La nuit<br/>des longs couteaux", "La nuit des longs couteaux"),
+                                            ("LE<br/>DÉPART", "Le départ")])
+def test_a_title_the_heading_wraps_keeps_the_contents_form(tmp_path, heading, label):
+    book = book_with(tmp_path, {"a.xhtml": f"<html><body><h1>{heading}</h1>{TEXT}</body></html>"}, [("a.xhtml", label)])
+    assert book.chapters[0].title == label
+
+
+@pytest.mark.parametrize("html, title", [('<span>1</span><span>Le départ</span>', "1 Le départ"),
+                                         ('Chapitre 1<span>Le départ</span>', "Chapitre 1 Le départ"),
+                                         ('<span>D</span><span>u sang</span>', "Du sang")])
+def test_heading_pieces_are_kept_apart_but_a_drop_cap_is_joined(html, title):
+    heading, _ = b._html_to_paragraphs(f"<html><body><h1>{html}</h1><p>{SENTENCE}</p></body></html>".encode())
+    assert heading == title
+
+
+def test_story_that_ends_with_a_colophon_is_still_read(tmp_path):
+    files = {f"c{k}.xhtml": f"<html><body>{TEXT}</body></html>" for k in (1, 2)}
+    files["c3.xhtml"] = f"<html><body><p>Le dernier soir. {SENTENCE * 12}</p><p>© Éditions Exemple, 2020. Tous droits réservés.</p></body></html>"
+    book = book_with(tmp_path, files, [])
+    assert any("Le dernier soir" in " ".join(c.paragraphs) for c in book.chapters)
