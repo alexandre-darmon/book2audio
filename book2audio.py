@@ -3,7 +3,8 @@
 # requires-python = ">=3.10,<3.13"
 # dependencies = [
 #   "mlx-audio; sys_platform == 'darwin' and platform_machine == 'arm64'",
-#   "misaki[en]; sys_platform == 'darwin' and platform_machine == 'arm64'",
+#   "misaki[en,zh]; sys_platform == 'darwin' and platform_machine == 'arm64'",   # Kokoro's English and Chinese. Its Japanese is heavy: see japanese_reader
+#   "torch<2.16; sys_platform == 'darwin' and platform_machine == 'arm64'",   # 2.16 removed torch.jit.script, which misaki's English still calls through spacy-curated-transformers 0.3
 #   "mistral-common[audio]; sys_platform == 'darwin' and platform_machine == 'arm64'",   # needed by Voxtral
 #   "en-core-web-sm @ https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.8.0/en_core_web_sm-3.8.0-py3-none-any.whl ; sys_platform == 'darwin' and platform_machine == 'arm64'",   # Kokoro's English needs it, and cannot fetch it by itself
 #   "mobi",                    # reads Kindle files (AZW3, MOBI) without Calibre
@@ -1405,8 +1406,34 @@ def _fr_numbers(text: str) -> str:
     return re.sub(rf"(?<![\d,.])(?<!\d[ \u00a0\u202f])({grouped})(?:,(\d+))?(?![\d,]\d)", grouped_number, text)
 
 
+# Japanese and Chinese: a character is several sounds (up to 4 in Chinese), and Kokoro drops without a word
+# what goes past 510 sounds in a passage. With 350 characters, more than half of the text was never read.
+CJK = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff]")
+CJK_MAX_CHARS = 100
+
+
+def split_cjk(text: str, max_chars: int) -> list[str]:
+    """split_paragraph for Japanese and Chinese, written without spaces and with their own punctuation."""
+    pieces: list[str] = []
+    for sentence in re.findall(r"[^。！？!?…]*[。！？!?…]+[」』”’）)】》]*|[^。！？!?…]+", text):
+        if len(sentence) <= max_chars:
+            pieces.append(sentence)
+            continue
+        for clause in re.findall(r"[^、，；：,;:]*[、，；：,;:]+|[^、，；：,;:]+", sentence):
+            pieces += [clause[i:i + max_chars] for i in range(0, len(clause), max_chars)]
+    chunks: list[str] = []                           # pack short sentences together
+    for piece in pieces:
+        if chunks and len(chunks[-1]) + len(piece) <= max_chars:
+            chunks[-1] += piece
+        else:
+            chunks.append(piece)
+    return [c.strip() for c in chunks if c.strip()]
+
+
 def split_paragraph(text: str, max_chars: int = MAX_CHARS) -> list[str]:
     """Cut on sentence ends first, then commas, so the voice never stops mid-phrase."""
+    if len(CJK.findall(text)) > len(text) / 3:       # not a French sentence that quotes one Chinese word
+        return split_cjk(text, min(max_chars, CJK_MAX_CHARS))
     sentences = re.findall(r".+?(?:[.!?…]+[\"'”’»)\]]*(?=\s|$)|$)", text, flags=re.S) or [text]
     merged: list[str] = []                           # "J. R. R. Tolkien", "M. Dupont": not sentence ends
     for part in sentences:
@@ -1667,6 +1694,50 @@ def load_local_first(model_id: str, load_model):
         hub.HF_HUB_OFFLINE = previous
 
 
+# Kokoro reads Japanese through misaki.ja. Its own list of packages asks for a 526 MB dictionary, fetched by a
+# separate command, and for pyopenjtalk, which must be compiled on the Mac. These four are enough, with a smaller
+# dictionary (UniDic 2.1: a 47 MB download, 250 MB on the disk). Still a lot for a language few books need, so they
+# are installed the first time a Japanese voice is used. The versions are the ones this was tried with.
+JAPANESE = ["fugashi==1.5.2", "jaconv==0.5.0", "mojimoji==0.0.13", "unidic-lite==1.0.8"]
+JAPANESE_DIR = Path.home() / "Library" / "Application Support" / "book2audio" / "japanese"
+
+
+def japanese_reader() -> None:
+    """Make misaki.ja importable, installing what it needs on first use."""
+    import importlib
+    import types
+
+    folder = JAPANESE_DIR / f"python{sys.version_info[0]}.{sys.version_info[1]}"    # compiled for one version of Python
+    if not folder.exists():
+        uv = shutil.which("uv")
+        if not uv:
+            sys.exit("Japanese needs uv to install itself (https://docs.astral.sh/uv/).")
+        REPORT.log("First use of a Japanese voice: downloading its dictionary once (about 50 MB, 250 MB on the disk).")
+        DOWNLOADED.add("japanese")
+        JAPANESE_DIR.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=JAPANESE_DIR, prefix=".tmp-") as tmp:
+            done = subprocess.run([uv, "pip", "install", "-q", "--no-deps", "--no-config", "--python", sys.executable,
+                                   "--target", f"{tmp}/new", *JAPANESE], capture_output=True, text=True)
+            if done.returncode:
+                why = done.stderr.strip()[-400:]
+                offline = re.search(r"error sending request|failed to (?:fetch|download)|dns error|timed out", why, re.I)
+                raise (ConnectionError if offline else RuntimeError)(f"The Japanese dictionary was not installed: {why}")
+            try:
+                os.rename(f"{tmp}/new", folder)      # whole or absent: a download cut short is started again
+            except OSError:
+                if not folder.exists():              # else another book2audio installed it meanwhile
+                    raise
+    if str(folder) not in sys.path:
+        sys.path.append(str(folder))                 # last: it never replaces a library of the app
+        importlib.invalidate_caches()
+    # misaki.ja imports pyopenjtalk, but only calls it in a mode that Kokoro does not use
+    if "pyopenjtalk" not in sys.modules:
+        try:
+            importlib.import_module("pyopenjtalk")
+        except ImportError:
+            sys.modules["pyopenjtalk"] = types.ModuleType("pyopenjtalk")
+
+
 class Synth:
     """Thin wrapper around mlx-audio. The model is loaded once and reused."""
 
@@ -1721,6 +1792,8 @@ class Synth:
             if re.fullmatch(r"[a-z][fm]_\w+", voice):      # a Kokoro voice carries its language: bf_emma is British
                 code = voice[0]
             self.kwargs = {"voice": voice, "lang_code": self.lang_code or code, "speed": self.speed}
+            if self.kwargs["lang_code"] == "j":
+                japanese_reader()
         elif "voxtral" in name:
             # Voxtral picks the language from the voice: fr_female, fr_male, casual_female...
             self.kwargs = {"voice": voice or default_voice(self.model_id, language)}
@@ -4443,6 +4516,7 @@ Object.assign(WORDS, { Woman:"Femme", Man:"Homme", Casual:"Décontracté", Cheer
     "Un problème inattendu a arrêté ce livre. Réessayez : tout ce qui a déjà été lu est gardé. Si l'échec revient, redémarrez book2audio, puis essayez un autre modèle de voix." });
 const num = s => String(s).replace(".", ",");
 const RULES = [
+  [/^Japanese needs uv to install itself \((https:\/\/docs\.astral\.sh\/uv\/)\)\.$/, (m, url) => `Le japonais a besoin de uv pour s'installer (${url}).`],
   [/^([^:]+) needs uv to install itself \((https:\/\/docs\.astral\.sh\/uv\/)\)\.$/, (m, label, url) => `${MODELS_FR[label] || label} a besoin de uv pour s'installer (${url}).`],
   [/^(.+?), (recommended|too big for this Mac|tight on this Mac|no (\w+) voice)$/, (m, label, tail, lang) => !MODELS_FR[label] ? m :
     MODELS_FR[label] + (tail === "recommended" ? ", recommandé" : tail.startsWith("too") ? ", trop gros pour ce Mac" : tail.startsWith("tight") ? ", juste sur ce Mac" : `, pas de voix en ${LANGS[lang] || lang}`)],
