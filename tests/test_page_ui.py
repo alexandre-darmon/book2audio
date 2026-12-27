@@ -227,7 +227,11 @@ SCRIPT_TEXTS = [
     "3 books to set up. Each one goes into the queue when you click Create the audiobook; the reading starts with the first.",
     "2 books to set up. Each one goes into the queue when you click Add to the queue.",
     # the book panel
-    "Create the audiobook", "Add to the queue", "Hide options", "Change", "To record", "done", "front matter",
+    "Create the audiobook", "Add to the queue", "Hide options", "Change", "To record", "done", "front matter", "other voice",
+    "Some chapters were made with another voice. With this voice the book is read again, and the old chapters go to the Trash.",
+    "Read again with this voice: the chapters made with the previous voice were moved to the Trash.",
+    "Another voice was used before: 2 chapters moved to the Trash, the book is read again from the start.",
+    "Another voice was used before: 1 chapter moved to the Trash, the book is read again from the start.",
     "4 chapters, 2.5 h of audio.", "1 chapter, 12 min of audio.", " About 3 h to create on this Mac with this model.",
     " Its speed on this Mac is not known yet: run a comparison to measure it.", " Tick at least one chapter.",
     ", French according to the book", "Jeanne Exemple, saved in ~/Audiobooks/La Maison du quai",
@@ -522,6 +526,49 @@ def test_two_books_with_the_same_title_show_two_folders(server, tmp_path):
             expect(page.locator("#meta")).to_have_text("Bruno B, enregistré dans ~/Audiobooks/Tome 1 - Bruno B")
         finally:
             browser.close()
+
+def test_chapters_made_with_another_voice_are_read_again(server, tmp_path):
+    import pdf_fixtures
+    sync_api = playwright_api()
+    url = server[0]
+    path = tmp_path / "relu.pdf"
+    pdf_fixtures.make(str(path), outline=True, title="Relu")
+    book = b.open_book(path, 500)
+    out = b.default_out(book)
+    out.mkdir(parents=True)
+    names = [b.chapter_target(out, n, book.chapters[n - 1], "m4a").name for n in (1, 2)]
+    for name in names:
+        (out / name).write_bytes(b"x")
+    alba = {"model": "pocket", "voice": "alba", "lang": "fr", "speed": 1.0, "lang_code": ""}
+    b.save_made_with(out, dict.fromkeys(names, alba))
+    with sync_api.sync_playwright() as p:
+        browser = launch_browser(p)
+        try:
+            page = browser.new_context(locale="fr-FR").new_page()
+            page.goto(url)
+            expect = sync_api.expect
+            page.set_input_files("#file", [str(path)])
+            expect(page.locator("#title")).to_have_text("Relu", timeout=20000)
+            page.locator("#change").click()             # the options: language, model, voice
+            page.select_option("#lang", "fr")
+            page.select_option("#model", "pocket")
+            expect(page.locator("#voices .v.sel")).to_have_attribute("data-id", "estelle")
+            rows = page.locator("#chapters .ch")
+            for k in (0, 1):                             # made with Alba: read again with Estelle
+                expect(rows.nth(k).locator(".tagk")).to_have_text("autre voix")
+                expect(rows.nth(k).locator("input")).to_be_checked()
+            expect(page.locator("#again")).to_be_visible()
+            expect(page.locator("#again")).to_have_text(fr("Some chapters were made with another voice. With this voice the book is read again, "
+                                                           "and the old chapters go to the Trash."))
+            page.locator('#voices .v[data-id="alba"]').click()     # the voice they were made with: done
+            for k in (0, 1):
+                expect(rows.nth(k).locator(".tagk")).to_have_text("fait")
+                expect(rows.nth(k).locator("input")).not_to_be_checked()
+            expect(rows.nth(2).locator("input")).to_be_checked()
+            expect(page.locator("#again")).to_be_hidden()
+        finally:
+            browser.close()
+
 
 @needs_node
 def test_night_messages_are_french():

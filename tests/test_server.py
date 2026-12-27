@@ -167,7 +167,7 @@ def test_status_has_what_the_page_reads(app):
     status, s = call(app["url"], "/status")
     assert status == 200
     for key in ("running", "lines", "i", "total", "error", "percent", "left", "current", "preview", "queue", "compare",
-                "segments", "speeds", "machine", "samples", "sample_errors", "my_voices", "boot", "kind", "title", "book_done"):
+                "segments", "speeds", "machine", "samples", "sample_errors", "my_voices", "boot", "kind", "title", "book_done", "book_made"):
         assert key in s, key
     assert isinstance(s["queue"], list) and isinstance(s["lines"], list) and isinstance(s["boot"], str)
     assert {"chip", "memory_gb"} <= set(s["machine"])
@@ -802,3 +802,55 @@ def test_two_books_with_the_same_title_do_not_share_a_folder(app):
     assert [c["done"] for c in other["chapters"]] == [False, False]
     call(url, "/discard", {"ids": [again["id"], other["id"]]})
     clear_queue(url)
+
+
+# ---- chapters made with another voice ----
+
+def reading(voice, model="pocket", lang="fr"):
+    return b.reading_key(argparse.Namespace(model=model, voice=voice, speed=1.0, lang_code=None), lang)
+
+
+def made_folder(app, title, voice):
+    """A book's folder holding its first chapter, made with this voice."""
+    out = app["home"] / "Audiobooks" / title
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "01 - Premier.m4a").write_bytes(b"x")
+    b.save_made_with(out, {"01 - Premier.m4a": reading(voice)})
+    return out
+
+
+def test_open_says_which_voice_made_each_chapter(app):
+    url = app["url"]
+    made_folder(app, "Faite avant", "juergen")
+    book = call(url, "/open", headers={"X-Name": "faite.epub"}, raw=epub_bytes(title="Faite avant"))[1]
+    assert book["out"] == "~/Audiobooks/Faite avant"
+    assert [c["done"] for c in book["chapters"]] == [True, False, False]
+    assert book["chapters"][0]["made"] == {"model": "pocket", "voice": "juergen", "lang": "fr"}
+    assert book["chapters"][1]["made"] is None
+    assert call(url, "/status")[1]["book_made"] == {"1": {"model": "pocket", "voice": "juergen", "lang": "fr"}}
+    call(url, "/discard", {"ids": [book["id"]]})
+
+
+def test_queue_count_ignores_chapters_of_another_voice(app, tmp_path, monkeypatch):
+    url = app["url"]
+    clear_queue(url)
+    out = made_folder(app, "Autre voix", "a")
+    data = epub_bytes(title="Autre voix")
+    book = call(url, "/open", headers={"X-Name": "autre.epub"}, raw=data)[1]
+    call(url, "/queue/add", {"id": book["id"], "chapters": [1, 2], "model": "pocket", "voice": "b", "lang": "fr"})
+    assert call(url, "/status")[1]["queue"][0]["done"] == 0                  # chapter 1 will be read again with voice b
+    assert json.loads(b.QUEUE_FILE.read_text())[0]["key"] == reading("b")
+    book = call(url, "/open", headers={"X-Name": "autre.epub"}, raw=data)[1]
+    call(url, "/queue/add", {"id": book["id"], "chapters": [1, 2], "model": "pocket", "voice": "a", "lang": "fr"})
+    assert call(url, "/status")[1]["queue"][0]["done"] == 1                  # the same voice: chapter 1 is done
+    clear_queue(url)
+    # a queue saved before the record existed has no key: its count is the files, as before
+    queue_file = tmp_path / ".queue.json"
+    queue_file.write_text(json.dumps([{"id": "1", "title": "Autre voix", "epub": str(out / ".source.epub"), "out": str(out),
+                                       "chapters": [1, 2], "model": "pocket", "voice": "b", "lang": "fr", "status": "done", "note": ""}]))
+    url2, thread, errors = start_on(queue_file, monkeypatch)
+    try:
+        assert not errors, errors
+        assert call(url2, "/status")[1]["queue"][0]["done"] == 1
+    finally:
+        stop_server(url2, thread, errors)

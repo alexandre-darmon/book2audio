@@ -491,6 +491,11 @@ def make_epub(path: Path, titles, cover: bytes = b"", title="Le Livre", author="
     return b.open_book(path, 500)
 
 
+def visible(folder: Path) -> list[Path]:
+    """The files Finder shows: not the hidden record of what made each chapter."""
+    return [p for p in folder.iterdir() if not p.name.startswith(".")]
+
+
 def make_args(**over):
     args = argparse.Namespace(model="pocket", voice=None, speed=1.0, lang_code=None, format="m4a", no_m4b=False,
                               iphone=False, no_titles=False, plain=False)
@@ -631,9 +636,9 @@ def test_other_formats_make_no_m4b(tmp_path, voices, sandbox, fmt):
     book = make_epub(tmp_path / "book.epub", TITLES[:2])
     out = tmp_path / "out"
     b.run_book(book, [1, 2], "fr", make_args(format=fmt, iphone=True), out)
-    assert sorted(p.name for p in out.iterdir()) == [f"01 - Le départ.{fmt}", f"02 - La lettre.{fmt}"]
+    assert sorted(p.name for p in visible(out)) == [f"01 - Le départ.{fmt}", f"02 - La lettre.{fmt}"]
     assert any("needs the m4a format" in m for m in sandbox.logs)
-    for p in out.iterdir():
+    for p in visible(out):
         assert b.audio_seconds(p) > 1
 
 
@@ -642,7 +647,7 @@ def test_without_ffmpeg_writes_wav(tmp_path, voices, sandbox, monkeypatch):
     book = make_epub(tmp_path / "book.epub", TITLES[:1])
     out = tmp_path / "out"
     b.run_book(book, [1], "fr", make_args(), out)
-    assert [p.name for p in out.iterdir()] == ["01 - Le départ.wav"]
+    assert [p.name for p in visible(out)] == ["01 - Le départ.wav"]
     assert any("ffmpeg not found" in m for m in sandbox.logs)
     data, rate = sf.read(str(out / "01 - Le départ.wav"))
     assert rate == RATE and len(data) > RATE
@@ -659,7 +664,7 @@ def test_titles_unsafe_for_file_names(tmp_path, voices):
     book = make_epub(tmp_path / "book.epub", ["Partie 1/2 : « Où ? »", "Fin*"], title="Livre: 1/2")
     out = tmp_path / "out"
     b.run_book(book, [1, 2], "fr", make_args(), out)
-    assert sorted(p.name for p in out.iterdir()) == ["01 - Partie 1 2 « Où ».m4a", "02 - Fin.m4a", "Livre 1 2.m4b"]
+    assert sorted(p.name for p in visible(out)) == ["01 - Partie 1 2 « Où ».m4a", "02 - Fin.m4a", "Livre 1 2.m4b"]
     m4b = out / "Livre 1 2.m4b"
     assert [m["title"] for m in m4b_chapters(m4b)] == ["Partie 1/2 : « Où ? »", "Fin*"]   # the real titles in the player
 
@@ -1206,3 +1211,156 @@ def test_run_book_claims_an_unclaimed_folder(tmp_path, voices):
     assert json.loads((other / b.MARKER).read_text())["key"] == "z" * 16     # never rewritten
     b.run_book(book, [1], "fr", make_args(no_m4b=True), tmp_path / "out")   # a folder chosen with -o stays as it is
     assert not (tmp_path / "out" / b.MARKER).exists()
+
+
+# --------------------------------------------------------------------------
+# Another voice: the book is read again, never mixed with the chapters of the old one
+# --------------------------------------------------------------------------
+def trash() -> Path:
+    return Path.home() / ".Trash"
+
+
+def made_with(out: Path) -> dict:
+    return json.loads((out / ".made-with.json").read_text())["files"]
+
+
+CHAPTER_FILES = ["01 - Le départ.m4a", "02 - La lettre.m4a", "03 - Le fleuve.m4a"]
+
+
+def chapters_said(book, voice) -> list[int]:
+    """The chapters a fake voice began, by their title read aloud."""
+    titles = {b.build_script(c, True, "fr")[0][0]: n for n, c in enumerate(book.chapters, 1)}
+    return [titles[t] for t in voice.said if t in titles]
+
+
+def test_another_voice_reads_the_whole_book_again(tmp_path, voices, sandbox):
+    book = make_epub(tmp_path / "book.epub", TITLES)
+    out = tmp_path / "out"
+    b.run_book(book, [1, 2, 3], "fr", make_args(voice="a"), out)
+    assert {k: v["voice"] for k, v in made_with(out).items()} == dict.fromkeys(CHAPTER_FILES, "a")
+    notes = b.run_book(book, [1, 2, 3], "fr", make_args(voice="b"), out)
+    assert chapters_said(book, voices.made[-1][0]) == [1, 2, 3]       # every chapter read with voice b
+    assert [m["title"] for m in m4b_chapters(out / "Le Livre.m4b")] == TITLES
+    assert {k: v["voice"] for k, v in made_with(out).items()} == dict.fromkeys(CHAPTER_FILES, "b")
+    assert notes and notes[0].startswith("Read again with this voice")
+    assert any(m.startswith("Another voice was used before: 3 chapters moved to the Trash") for m in sandbox.logs)
+    assert set(CHAPTER_FILES) | {"Le Livre.m4b"} <= {p.name for p in trash().iterdir()}
+
+
+def test_same_voice_keeps_the_chapters_done(tmp_path, voices, sandbox):
+    book = make_epub(tmp_path / "book.epub", TITLES)
+    out = tmp_path / "out"
+    b.run_book(book, [1, 3], "fr", make_args(voice="a"), out)
+    times = [(out / CHAPTER_FILES[i]).stat().st_mtime_ns for i in (0, 2)]
+    notes = b.run_book(book, [1, 2, 3], "fr", make_args(voice="a"), out)
+    assert [(out / CHAPTER_FILES[i]).stat().st_mtime_ns for i in (0, 2)] == times
+    assert chapters_said(book, voices.made[-1][0]) == [2]
+    assert not trash().exists() or not list(trash().iterdir())
+    assert notes == []
+
+
+def test_another_voice_also_clears_chapters_not_chosen(tmp_path, voices, sandbox):
+    book = make_epub(tmp_path / "book.epub", TITLES)
+    out = tmp_path / "out"
+    b.run_book(book, [1, 2], "fr", make_args(voice="a"), out)
+    b.run_book(book, [3], "fr", make_args(voice="b"), out)
+    assert not (out / CHAPTER_FILES[0]).exists() and not (out / CHAPTER_FILES[1]).exists()
+    assert [m["title"] for m in m4b_chapters(out / "Le Livre.m4b")] == ["Le fleuve"]     # never two voices in one book
+    assert list(made_with(out)) == [CHAPTER_FILES[2]]
+
+
+@pytest.mark.parametrize("change", [{"speed": 1.2}, {"model": "kyutai"}])
+def test_another_speed_or_model_starts_again(tmp_path, voices, sandbox, change):
+    book = make_epub(tmp_path / "book.epub", TITLES[:2])
+    out = tmp_path / "out"
+    b.run_book(book, [1, 2], "fr", make_args(voice="a"), out)
+    b.run_book(book, [1, 2], "fr", make_args(voice="a", **change), out)
+    assert chapters_said(book, voices.made[-1][0]) == [1, 2]
+    assert {p.name for p in trash().iterdir()} >= set(CHAPTER_FILES[:2])
+
+
+def test_default_voice_and_the_same_voice_named_are_the_same(tmp_path, voices, sandbox):
+    book = make_epub(tmp_path / "book.epub", TITLES[:2])
+    out = tmp_path / "out"
+    b.run_book(book, [1, 2], "fr", make_args(model="pocket", voice=None), out)
+    named = b.default_voice("pocket", "fr")
+    assert named == "estelle"
+    b.run_book(book, [1, 2], "fr", make_args(model="pocket", voice=named), out)
+    assert len(voices.made) == 1                     # nothing read again: no voice even loaded
+    assert not trash().exists()
+
+
+def test_a_book_stopped_then_resumed_with_its_voice_continues(tmp_path, voices, sandbox):
+    book = make_epub(tmp_path / "book.epub", TITLES)
+    out = tmp_path / "out"
+    voices.stop_at = len(b.build_script(book.chapters[0], True, "fr")) + 2      # inside chapter 2
+    with pytest.raises(b.Stopped):
+        b.run_book(book, [1, 2, 3], "fr", make_args(voice="a"), out)
+    first = (out / CHAPTER_FILES[0]).stat().st_mtime_ns
+    assert (out / ".tmp-02.pcm").exists()
+    b.run_book(book, [1, 2, 3], "fr", make_args(voice="a"), out)
+    assert (out / CHAPTER_FILES[0]).stat().st_mtime_ns == first
+    assert voices.made[-1][0].said[0] == b.build_script(book.chapters[1], True, "fr")[1][0]   # the raw audio of chapter 2 is used
+    assert not trash().exists()
+
+
+def test_another_voice_drops_the_half_read_chapter(tmp_path, voices, sandbox, monkeypatch):
+    book = make_epub(tmp_path / "book.epub", TITLES)
+    out = tmp_path / "out"
+    voices.stop_at = len(b.build_script(book.chapters[0], True, "fr")) + 2
+    with pytest.raises(b.Stopped):
+        b.run_book(book, [1, 2, 3], "fr", make_args(voice="a"), out)
+    assert (out / ".tmp-02.pcm").exists()
+    asked = []
+    monkeypatch.setattr(b, "check_space", lambda folder, need: asked.append((need, sorted(p.name for p in folder.glob(".tmp-*")))))
+    b.run_book(book, [1, 2, 3], "fr", make_args(voice="b"), out)
+    b.run_book(book, [1, 2, 3], "fr", make_args(voice="b"), tmp_path / "fresh")
+    assert asked[0] == asked[1] == (asked[1][0], [])   # the old raw audio is gone first, and its space is asked for again
+    assert chapters_said(book, voices.made[-2][0]) == [1, 2, 3]
+
+
+def test_chapters_without_a_record_are_kept(tmp_path, voices, sandbox):
+    book = make_epub(tmp_path / "book.epub", TITLES[:2])
+    out = tmp_path / "out"
+    b.run_book(book, [1], "fr", make_args(voice="a", no_m4b=True), out)
+    (out / ".made-with.json").unlink()               # a folder made before the record existed
+    first = (out / CHAPTER_FILES[0]).stat().st_mtime_ns
+    notes = b.run_book(book, [1, 2], "fr", make_args(voice="b"), out)
+    assert (out / CHAPTER_FILES[0]).stat().st_mtime_ns == first
+    assert notes == [] and not trash().exists()
+    assert list(made_with(out)) == [CHAPTER_FILES[1]]
+
+
+@pytest.mark.parametrize("content", ["{", "[]", '{"files": 3}', '{"files": {"01 - Le départ.m4a": "a"}}'])
+def test_a_damaged_record_is_ignored(tmp_path, voices, sandbox, content):
+    book = make_epub(tmp_path / "book.epub", TITLES[:2])
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / ".made-with.json").write_text(content)
+    b.run_book(book, [1, 2], "fr", make_args(voice="a"), out)
+    assert {k: v["voice"] for k, v in made_with(out).items()} == dict.fromkeys(CHAPTER_FILES[:2], "a")
+
+
+def test_trash_falls_back_to_delete(tmp_path, voices, sandbox, monkeypatch):
+    book = make_epub(tmp_path / "book.epub", TITLES[:2])
+    out = tmp_path / "out"
+    b.run_book(book, [1], "fr", make_args(voice="a", no_m4b=True), out)
+    real = b.os.replace
+
+    def no_trash(src, dst):
+        if ".Trash" in str(dst):
+            raise OSError(18, "Invalid cross-device link")
+        real(src, dst)
+    monkeypatch.setattr(b.os, "replace", no_trash)
+    b.run_book(book, [2], "fr", make_args(voice="b", no_m4b=True), out)
+    assert not (out / CHAPTER_FILES[0]).exists() and not list(trash().iterdir())
+    assert list(made_with(out)) == [CHAPTER_FILES[1]]
+
+
+def test_the_reading_key_names_a_model_as_the_page_does():
+    full = b.MODEL_ALIASES["voxtral-4bit"]
+    args = make_args(model=full, voice=None)
+    assert b.reading_key(args, "fr") == b.reading_key(make_args(model="voxtral-4bit", voice="fr_female"), "fr") == \
+        {"model": "voxtral-4bit", "voice": "fr_female", "lang": "fr", "speed": 1.0, "lang_code": ""}
+    assert b.default_voice("kokoro", "en-gb") == "bf_emma" and b.default_voice(b.DEFAULT_MODEL, "fr") == "ff_siwis"
+    assert b.default_voice("kyutai", "xx") == b.KYUTAI_VOICES["en"] and b.default_voice("some/other-model", "fr") == ""

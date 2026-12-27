@@ -33,7 +33,7 @@ Next time, open **book2audio** from the Applications folder inside your home fol
 2. Keep the whole book, or untick chapters.
 3. Click **Create the audiobook** and wait for the reading to end.
 
-The audiobook is one `.m4b` file with chapters and the book's cover, in `~/Audiobooks`. Reading can be paused and resumed at any time. After a crash, a power cut or a restart, it carries on by itself where it stopped.
+The audiobook is one `.m4b` file with chapters and the book's cover, in `~/Audiobooks`. Reading can be paused and resumed at any time. After a crash, a power cut or a restart, it carries on by itself where it stopped. Resuming keeps the chapters made with the same voice; choosing another voice, model or speed reads the whole book again and moves the old chapters to the Trash (rename the book's folder first to keep both).
 
 ## On your iPhone
 
