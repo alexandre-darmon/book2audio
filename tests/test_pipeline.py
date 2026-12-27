@@ -897,10 +897,11 @@ def test_a_stopped_voice_takes_its_children_with_it(tmp_path, monkeypatch):
         while time.monotonic() < deadline:
             try:
                 os.kill(child, 0)
-            except ProcessLookupError:
-                break
-            if Path(f"/proc/{child}/stat").exists() and Path(f"/proc/{child}/stat").read_text().split()[2] == "Z":
-                break                                # killed, waiting for its parent to collect it
+                stat = Path(f"/proc/{child}/stat")   # Linux only
+                if stat.exists() and stat.read_text().split()[2] == "Z":
+                    break                            # killed, waiting for its parent to collect it
+            except (ProcessLookupError, FileNotFoundError):
+                break                                # gone, perhaps between two of the lines above
             time.sleep(0.05)
         else:
             pytest.fail("the model process was left running")
