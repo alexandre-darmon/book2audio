@@ -81,7 +81,7 @@ Un passage est relu si sa durée dépasse **2 s + 1 s par tranche de 7 caractèr
 
 Les 384 passages fragiles relus avec le nouveau code et la même graine : **381 identiques au bit près**, et les 3 titres délirants corrigés (9,2 s → 0,48 s ; 5,92 s → 0,56 s ; 7,6 s → 2,08 s, encore un peu long).
 
-Le livre entier n'a pas encore été relu avec le nouveau code.
+L'extrait complet, relu avec la graine du tirage 6 : **196 passages sur 197 identiques au bit près**. Seul « Trois. » change (5,76 s → 1,12 s, encore un peu long). Lecture en 169,8 s, sur secteur, sans swap ajouté ; l'ancien code avait pris 170,7 s ([RAPPORT.md](RAPPORT.md)) : aucun temps ajouté mesurable.
 
 - **Temps ajouté** : une relecture d'un passage très court, soit une à trois secondes par titre concerné. Presque rien pour les autres livres : 1 passage relu sur 2 364.
 - **Mémoire** : celle d'un passage de plus, comme pour les relectures qui existaient déjà.
