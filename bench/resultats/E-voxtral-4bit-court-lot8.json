@@ -1,0 +1,91 @@
+{
+ "nom": "E-voxtral-4bit-court-lot8",
+ "quand": "2026-12-27 12:36",
+ "charge_avant": 3.2,
+ "modele": "voxtral-4bit",
+ "texte": "court",
+ "lot": 8,
+ "decalage": 0,
+ "cache_mo": 512,
+ "nb_passages": 13,
+ "caracteres": 2008,
+ "lecture_s": 18.1,
+ "parole_s": 109.6,
+ "vitesse_parole": 6.07,
+ "lufs": -21.4,
+ "crete_dbfs": -1.2,
+ "duree_s": 117.1,
+ "memoire_pic_go": 3.73,
+ "coeurs_occupes": 0.23,
+ "gpu_moyen_pct": 98,
+ "memoire_libre_min_pct": 70,
+ "swap_ajoute_mo": 0.0,
+ "mlx_pic_go": 3.81,
+ "passages": [
+  {
+   "n": 169,
+   "audio": 9.12,
+   "texte": "Or, précisément, ainsi que le disait le Morning Chronicle, on avait lieu de supposer que l'auteur du vol ne faisait partie d'aucune des sociétés de voleurs d'Angleterre."
+  },
+  {
+   "n": 267,
+   "audio": 15.44,
+   "texte": "Pendant cette journée du 29 septembre, un gentleman bien mis, de bonnes manières, l'air distingué, avait été remarqué, qui allait et venait dans la salle des paiements, théâtre du vol. L'enquête avait permis de refaire assez exactement le signalement de ce gentleman,"
+  },
+  {
+   "n": 213,
+   "audio": 11.44,
+   "texte": "signalement qui fut aussitôt adressé à tous les détectives du Royaume-Uni et du continent quelques bons esprits—et Gauthier Ralph était du nombre—se croyaient donc fondés à espérer que le voleur n'échapperait pas."
+  },
+  {
+   "n": 191,
+   "audio": 9.76,
+   "texte": "Comme on le pense, ce fait était à l'ordre du jour à Londres et dans toute l'Angleterre. On discutait, on se passionnait pour ou contre les probabilités du succès de la police métropolitaine."
+  },
+  {
+   "n": 169,
+   "audio": 7.28,
+   "texte": "On ne s'étonnera donc pas d'entendre les membres du Reform-Club traiter la même question, d'autant plus que l'un des sous-gouverneurs de la Banque se trouvait parmi eux."
+  },
+  {
+   "n": 250,
+   "audio": 13.52,
+   "texte": "L'honorable Gauthier Ralph ne voulait pas douter du résultat des recherches, estimant que la prime offerte devrait singulièrement aiguiser le zèle et l'intelligence des agents. Mais son collègue, Andrew Stuart, était loin de partager cette confiance."
+  },
+  {
+   "n": 267,
+   "audio": 17.12,
+   "texte": "La discussion continua donc entre les gentlemen, qui s'étaient assis à une table de whist, Stuart devant Flanagan, Fallentin devant Phileas Fogg. Pendant le jeu, les joueurs ne parlaient pas, mais entre les robres, la conversation interrompue reprenait de plus belle."
+  },
+  {
+   "n": 118,
+   "audio": 5.44,
+   "texte": "«Je soutiens, dit Andrew Stuart, que les chances sont en faveur du voleur, qui ne peut manquer d'être un habile homme!"
+  },
+  {
+   "n": 91,
+   "audio": 4.96,
+   "texte": "—Allons donc! répondit Ralph, il n'y a plus un seul pays dans lequel il puisse se réfugier."
+  },
+  {
+   "n": 13,
+   "audio": 0.96,
+   "texte": "—Par exemple!"
+  },
+  {
+   "n": 28,
+   "audio": 1.12,
+   "texte": "—Où voulez-vous qu'il aille?"
+  },
+  {
+   "n": 87,
+   "audio": 4.72,
+   "texte": "—Je n'en sais rien, répondit Andrew Stuart, mais, après tout, la terre est assez vaste."
+  },
+  {
+   "n": 145,
+   "audio": 8.72,
+   "texte": "—Elle l'était autrefois…» dit à mi-voix Phileas Fogg. Puis: «À vous de couper, monsieur», ajouta-t-il en présentant les cartes à Thomas Flanagan."
+  }
+ ]
+}
