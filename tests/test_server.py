@@ -771,8 +771,8 @@ def test_audio_is_served_in_ranges_and_never_outside_the_book(app):
 
 def test_audio_range_past_the_end(app):
     url = app["url"]
-    open_book(app, "pdf")
-    out = app["home"] / "Audiobooks" / "Le Livre"
+    # the folder the app chose: not "Le Livre" when the test above left a chapter there that is not this book's
+    out = Path(open_book(app, "pdf")["out"]).expanduser()
     out.mkdir(parents=True, exist_ok=True)
     (out / "short.m4a").write_bytes(b"0123456789")
     port = int(url.rsplit(":", 1)[1])
