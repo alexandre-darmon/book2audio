@@ -188,6 +188,63 @@ def test_metadata_defaults(tmp_path):
     assert b.read_epub(chapters_epub(tmp_path / "x.epub", metadata=""), 500).language == "en"
 
 
+@pytest.mark.parametrize("index, volume", [("2.0", "2"), ("1.5", "1.5"), ("", ""), ("abc", ""), ("0", "")])
+def test_calibre_series_and_volume(tmp_path, index, volume):
+    extra = '<meta name="calibre:series" content="Fondation"/>' + (f'<meta name="calibre:series_index" content="{index}"/>' if index else "")
+    book = b.read_epub(chapters_epub(tmp_path / "s.epub", extra_meta=extra), 500)
+    assert (book.series, book.volume) == ("Fondation", volume)
+
+
+def test_epub3_collection_is_a_series_unless_it_is_a_set(tmp_path):
+    series = ('<meta property="belongs-to-collection" id="c1">Les Rougon-Macquart</meta>'
+              '<meta refines="#c1" property="collection-type">series</meta><meta refines="#c1" property="group-position">7</meta>')
+    book = b.read_epub(chapters_epub(tmp_path / "a.epub", extra_meta=series), 500)
+    assert (book.series, book.volume) == ("Les Rougon-Macquart", "7")
+    a_set = ('<meta property="belongs-to-collection" id="c2">Romans du XIXe</meta>'
+             '<meta refines="#c2" property="collection-type">set</meta>')
+    assert b.read_epub(chapters_epub(tmp_path / "b.epub", extra_meta=a_set), 500).series == ""
+
+
+def test_no_series_no_volume_and_a_plain_book_has_no_extras(tmp_path):
+    # Calibre writes series_index 1.0 into every book: alone it is not a volume
+    book = b.read_epub(chapters_epub(tmp_path / "i.epub", extra_meta='<meta name="calibre:series_index" content="1.0"/>'), 500)
+    assert (book.series, book.volume) == ("", "")
+    book = b.read_epub(chapters_epub(tmp_path / "p.epub"), 500)
+    assert (book.series, book.volume, book.summary, book.year) == ("", "", "", "")
+
+
+def test_description_becomes_plain_text_and_is_cut(tmp_path):
+    html = "&lt;p&gt;Un  roman &amp;amp; une &lt;b&gt;histoire&lt;/b&gt;.&lt;/p&gt;"
+    book = b.read_epub(chapters_epub(tmp_path / "d.epub", extra_meta=f"<dc:description>{html}</dc:description>"), 500)
+    assert book.summary == "Un roman & une histoire."
+    long = "mot " * 1500
+    book = b.read_epub(chapters_epub(tmp_path / "l.epub", extra_meta=f"<dc:description>{long}</dc:description>"), 500)
+    assert book.summary.endswith("…") and 3900 < len(book.summary) <= 4001 and "mot…" in book.summary
+
+
+@pytest.mark.parametrize("dates, year", [
+    ('<dc:date>2015-03-12T00:00:00+00:00</dc:date>', "2015"),
+    ('<dc:date>0101-01-01T00:00:00+00:00</dc:date>', ""),       # Calibre's "unknown"
+    ('<dc:date>1862</dc:date>', "1862"),
+    ('<dc:date>2999-01-01</dc:date>', ""),
+    ('<dc:date opf:event="modification" xmlns:opf="http://www.idpf.org/2007/opf">2020-05-01</dc:date>'
+     '<dc:date opf:event="publication" xmlns:opf="http://www.idpf.org/2007/opf">1998</dc:date>', "1998"),
+])
+def test_publication_year(tmp_path, dates, year):
+    assert b.read_epub(chapters_epub(tmp_path / "y.epub", extra_meta=dates), 500).year == year
+
+
+def test_series_kept_in_a_comment_by_kindleunpack(tmp_path):
+    comment = ('<!-- Extra MetaData from RESC\n<meta name="calibre:series" content="Dune"/>'
+               '<meta name="calibre:series_index" content="3.0"/>\n-->')
+    book = b.read_epub(chapters_epub(tmp_path / "k.epub", extra_meta=comment), 500)
+    assert (book.series, book.volume) == ("Dune", "3")
+
+
+def test_book_metadata_never_raises():
+    assert b.book_metadata(None, "") == {"series": "", "volume": "", "summary": "", "year": ""}
+
+
 @pytest.mark.parametrize("how", ["properties", "meta", "id", "href"])
 def test_cover_is_found(tmp_path, how):
     manifest = [("c1", "c1.xhtml", "application/xhtml+xml", ""), ("pic", "pic.jpg", "image/jpeg", "")]
@@ -326,6 +383,17 @@ def test_old_mobi_drop_caps_and_cp1252(tmp_path):
     text = b.read_epub(out, 100).chapters[0].paragraphs[0]
     # the large first letter is glued back to its word: "Lorsque", not "L orsque"
     assert text.startswith("Lorsque l’été vint"), text
+
+
+def test_old_mobi_keeps_description_date_and_series(tmp_path):
+    body = f"<h2>Un</h2><p>{SENTENCE * 15}</p>"
+    opf = ('<package><metadata><dc:title>T</dc:title><dc:description>&lt;p&gt;Un été &amp;amp; un hiver.&lt;/p&gt;</dc:description>'
+           '<dc:date>1957-04-01</dc:date><meta name="calibre:series" content="L&apos;&quot;Été&quot; &amp; co"/>'
+           '<meta name="calibre:series_index" content="4.0"/></metadata></package>')
+    out = tmp_path / "book.epub"
+    b.html_to_epub(mobi_folder(tmp_path, body, opf), out, "T")
+    book = b.read_epub(out, 100)
+    assert (book.series, book.volume, book.summary, book.year) == ('L\'"Été" & co', "4", "Un été & un hiver.", "1957")
 
 
 def test_old_mobi_cover_from_opf(tmp_path):

@@ -26,7 +26,10 @@ from __future__ import annotations
 import argparse
 import ctypes
 import errno
+import functools
+import hashlib
 import json
+import math
 import os
 import posixpath
 import queue
@@ -41,7 +44,7 @@ import webbrowser
 import xml.etree.ElementTree as ET
 import zipfile
 from contextlib import contextmanager
-from html import unescape
+from html import escape, unescape
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -108,6 +111,11 @@ class Book:
     chapters: list[Chapter]
     cover: bytes = b""          # the cover image found inside the ebook, if any
     cover_ext: str = ""
+    key: str = ""               # a hash of the book file: tells apart two books with the same title
+    series: str = ""            # from the ebook, written into the .m4b tags
+    volume: str = ""            # its number in the series: "2", or "1.5"
+    summary: str = ""
+    year: str = ""
 
 
 BLOCKS = ["p", "div", "h1", "h2", "h3", "h4", "h5", "h6", "li", "blockquote",
@@ -516,13 +524,81 @@ def _toc_labels(z: zipfile.ZipFile, manifest: list[dict], base: str) -> dict[str
     return labels
 
 
+def _volume(text: str) -> str:
+    """A series index as players show it: "2.0" is "2"; nonsense or a placeholder gives ""."""
+    try:
+        v = float(text.strip().replace(",", "."))
+    except (ValueError, AttributeError):
+        return ""
+    if not math.isfinite(v) or v <= 0 or v > 9999:
+        return ""
+    return str(int(v)) if v == int(v) else f"{v:g}"
+
+
+def _year(dates: list[tuple[str, str]]) -> str:
+    """The year the book came out. A modification or creation date is the file's, not the book's;
+    Calibre writes 0101-01-01 when it does not know, which no pattern below matches."""
+    order = [t for e, t in dates if e == "publication"] + [t for e, t in dates if not e]
+    for text in order:
+        found = re.search(r"\b(1[5-9]\d\d|20\d\d)\b", text)
+        if found and int(found.group(1)) <= time.localtime().tm_year + 1:
+            return found.group(1)
+    return ""
+
+
+def _summary(text: str) -> str:
+    """Calibre keeps the description as HTML, sometimes pages long: plain text, cut at about 4000 characters."""
+    text = re.sub(r"</?(?:p|div|br|li|h\d|tr|td)\b[^>]*>", " ", text, flags=re.I)   # blocks part words; <b> or <i> do not
+    text = _clean(unescape(re.sub(r"<[^>]+>", "", text)))
+    return _cut(text, 4000) if len(text) > 4000 else text
+
+
+def _cut(text: str, size: int) -> str:
+    """At most size characters and "…", cut at a word when there is one."""
+    at = text.rfind(" ", 0, size)
+    return text[:at if at > 0 else size].rstrip(" ,;:") + "…"
+
+
+def book_metadata(opf: ET.Element | None, raw: str) -> dict[str, str]:
+    """Series, volume, summary and year from an ebook's OPF. raw is the same OPF as text, for what
+    KindleUnpack leaves inside an XML comment. A missing field is ""; never raises."""
+    empty = {"series": "", "volume": "", "summary": "", "year": ""}
+    if opf is None:
+        return empty
+    try:
+        metas = opf.findall(".//{*}metadata/{*}meta")
+        named = {m.get("name"): m.get("content") or "" for m in metas if m.get("name")}
+        series, volume = named.get("calibre:series", ""), named.get("calibre:series_index", "")
+        if not series.strip():                       # EPUB 3: a collection, refined as a series
+            refines = lambda i, p: next(((m.text or "").strip() for m in metas
+                                         if m.get("refines") == "#" + i and m.get("property") == p), "")
+            for m in metas:
+                if m.get("property") == "belongs-to-collection" and (m.text or "").strip() \
+                        and refines(m.get("id", ""), "collection-type") in ("", "series"):
+                    series, volume = m.text, refines(m.get("id", ""), "group-position")
+                    break
+        if not series.strip():                       # Calibre's data that KindleUnpack keeps in a comment
+            found = lambda n: re.search(rf'<meta\b(?=[^>]*\bname="{n}")[^>]*\bcontent="([^"]*)"', raw)
+            series = unescape(found("calibre:series").group(1)) if found("calibre:series") else ""
+            volume = unescape(found("calibre:series_index").group(1)) if found("calibre:series_index") else ""
+        series = _clean(series)
+        description = opf.find(".//{*}metadata/{*}description")
+        dates = [(d.get("{http://www.idpf.org/2007/opf}event") or d.get("event") or "", d.text or "")
+                 for d in opf.findall(".//{*}metadata/{*}date")]
+        return {"series": series, "volume": _volume(volume) if series else "",   # Calibre gives every book index 1.0
+                "summary": _summary(description.text or "") if description is not None else "", "year": _year(dates)}
+    except (ValueError, AttributeError, TypeError):
+        return empty
+
+
 def read_epub(path: Path, min_chars: int = 500) -> Book:
     with zipfile.ZipFile(path) as z:
         if "META-INF/encryption.xml" in z.namelist() and b"EncryptedData" in z.read("META-INF/encryption.xml"):
             print("Warning: this EPUB contains encrypted parts (DRM?). Text may be unreadable.", file=sys.stderr)
         container = ET.fromstring(z.read("META-INF/container.xml"))
         opf_path = container.find(".//{*}rootfile").get("full-path")
-        opf = ET.fromstring(z.read(opf_path))
+        raw_opf = z.read(opf_path)
+        opf = ET.fromstring(raw_opf)
         base = posixpath.dirname(opf_path)
 
         def meta(name: str, default: str) -> str:
@@ -626,7 +702,8 @@ def read_epub(path: Path, min_chars: int = 500) -> Book:
 
     _drop_page_numbers(chapters)
     chapters = keep_chapters(chapters, min_chars)
-    return Book(meta("title", path.stem), meta("creator", ""), meta("language", "en").lower(), chapters, cover, cover_ext)
+    return Book(meta("title", path.stem), meta("creator", ""), meta("language", "en").lower(), chapters, cover, cover_ext,
+                **book_metadata(opf, raw_opf.decode("utf-8", "replace")))
 
 
 def html_to_epub(html: Path, out: Path, fallback_title: str) -> None:
@@ -683,6 +760,11 @@ def html_to_epub(html: Path, out: Path, fallback_title: str) -> None:
             pieces.append((titles.get(start, ""), part))
     names = [f"part{i:04d}.xhtml" for i in range(1, len(pieces) + 1)]
     esc = lambda t: t.replace("&", "&amp;").replace("<", "&lt;")
+    extra = "".join(f"<dc:{name}>{esc(field(name))}</dc:{name}>" for name in ("description", "date") if field(name))
+    for name in ("calibre:series", "calibre:series_index"):      # kept for the audiobook's tags
+        found = re.search(rf'<meta\b(?=[^>]*\bname="{name}")[^>]*\bcontent="([^"]*)"', meta)
+        if found:
+            extra += f'<meta name="{name}" content="{escape(unescape(found.group(1)), quote=True)}"/>'
     cover = re.search(r'<meta name="cover" content="([^"]+)"', meta)
     cover = re.search(rf'<item[^>]*id="{re.escape(cover.group(1))}"[^>]*href="([^"]+)"', meta) if cover else None
     cover_file = html.parent / cover.group(1) if cover else None
@@ -698,7 +780,7 @@ def html_to_epub(html: Path, out: Path, fallback_title: str) -> None:
         z.writestr("book.opf", '<?xml version="1.0" encoding="utf-8"?><package xmlns="http://www.idpf.org/2007/opf" version="2.0">'
                    '<metadata xmlns:dc="http://purl.org/dc/elements/1.1/">'
                    f'<dc:title>{esc(field("title", fallback_title))}</dc:title><dc:creator>{esc(field("creator"))}</dc:creator>'
-                   f'<dc:language>{esc(field("language", "en"))}</dc:language></metadata><manifest>'
+                   f'<dc:language>{esc(field("language", "en"))}</dc:language>{extra}</metadata><manifest>'
                    '<item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>' + cover_item
                    + "".join(f'<item id="p{i}" href="{n}" media-type="application/xhtml+xml"/>' for i, n in enumerate(names))
                    + '</manifest><spine toc="ncx">' + "".join(f'<itemref idref="p{i}"/>' for i in range(len(names))) + "</spine></package>")
@@ -1412,6 +1494,10 @@ class VoiceHung(RuntimeError):
     """The voice stopped answering: it was stopped, and is started again at the next passage."""
 
 
+class VoiceCouldNotStart(RuntimeError):
+    """The voice model could not be loaded or started: said plainly, the cause is kept as its __cause__."""
+
+
 class ReadingError(Exception):
     """A failure said in plain words to the reader, unlike an error of the program."""
 
@@ -1515,6 +1601,23 @@ class Tracker:
         return f"about {fmt_duration(left)} left (done around {time.strftime('%H:%M', time.localtime(time.time() + left))})"
 
 
+def queue_seconds_left(current: float | None, books: list[dict], speeds: dict, loads: dict, loaded: str = "") -> float | None:
+    """The whole queue: the book being read (current), then each waiting book ({"model", "chars"}, in order),
+    with a model load each time the model changes. None when a part is unknown: no end time that is too early."""
+    if current is None:
+        return None
+    total, previous = current, loaded
+    for book in books:
+        speed = speeds.get(book["model"])
+        if book["chars"] is None or not speed or speed <= 0:
+            return None
+        if book["model"] != previous:
+            total += loads.get(book["model"], 0)
+        total += book["chars"] / CHARS_PER_SECOND / speed
+        previous = book["model"]
+    return total
+
+
 REPORT = Report()
 
 
@@ -1574,14 +1677,14 @@ class Synth:
         """Change the voice. The model stays loaded: only what is passed to it changes."""
         short, name = language.split("-")[0], self.model_id.lower()
         if "kokoro" in name:
-            code, default_voice = KOKORO.get(language) or KOKORO.get(short) or KOKORO["en"]
-            voice = voice or default_voice
+            code = (KOKORO.get(language) or KOKORO.get(short) or KOKORO["en"])[0]
+            voice = voice or default_voice(self.model_id, language)
             if re.fullmatch(r"[a-z][fm]_\w+", voice):      # a Kokoro voice carries its language: bf_emma is British
                 code = voice[0]
             self.kwargs = {"voice": voice, "lang_code": self.lang_code or code, "speed": self.speed}
         elif "voxtral" in name:
             # Voxtral picks the language from the voice: fr_female, fr_male, casual_female...
-            self.kwargs = {"voice": voice or VOXTRAL.get(short, "casual_female")}
+            self.kwargs = {"voice": voice or default_voice(self.model_id, language)}
             if self.lang_code:
                 self.kwargs["lang_code"] = self.lang_code
         elif "chatterbox" in name:
@@ -1709,6 +1812,7 @@ def level(audio, rate: int):
 
 
 GIVE_UP_AFTER = 3        # passages in a row the voice cannot read: then it is the voice that is broken, not the text
+LAST_VOICE_ERROR: list[BaseException | None] = [None]   # why the voice last failed: said when it gives up
 
 
 def say_safely(synth, text: str):
@@ -1724,6 +1828,7 @@ def say_safely(synth, text: str):
         except (Stopped, KeyboardInterrupt, SystemExit):
             raise
         except VoiceHung as e:                       # each try would cost minutes: left out at once
+            LAST_VOICE_ERROR[0] = e
             REPORT.log(f"   Left out a passage the voice got stuck on: {text[:80]}")
             return None
         except Exception as e:
@@ -1738,7 +1843,8 @@ def say_safely(synth, text: str):
                 pieces.append(np.asarray(synth.say(sentence), dtype=np.float32).reshape(-1))
             except (Stopped, KeyboardInterrupt, SystemExit):
                 raise
-            except VoiceHung:
+            except VoiceHung as e:
+                error = e
                 REPORT.log(f"   Left out a sentence the voice got stuck on: {sentence[:80]}")
                 break
             except Exception as e:
@@ -1746,8 +1852,21 @@ def say_safely(synth, text: str):
                 REPORT.log(f"   Left out a sentence the voice could not read: {sentence[:80]}")
         if pieces:
             return np.concatenate(pieces)
+    LAST_VOICE_ERROR[0] = error
     REPORT.log(f"   Left out a passage the voice could not read ({type(error).__name__}: {str(error)[:120]}): {text[:80]}")
     return None
+
+
+def voice_gave_up(failed: int) -> str:
+    """Why the voice gave up, in words that say what to do: stuck, out of memory, or just unable to read."""
+    last = LAST_VOICE_ERROR[0]
+    if last is not None:
+        REPORT.log(f"The voice gave up. Technical detail: {technical(last)}")
+    why = plain_failure(last) if last is not None else ""
+    if why in (VOICE_STUCK, NO_MEMORY):
+        return why
+    return (f"The voice could not read {failed} passages in a row. Start the queue again; if it fails "
+            "at the same place, try another voice or model.")
 
 
 def render_chapter(synth, script: list[tuple[str, float]], pcm: Path, tracker: Tracker | None = None, resume: bool = True,
@@ -1803,11 +1922,11 @@ def render_chapter(synth, script: list[tuple[str, float]], pcm: Path, tracker: T
                                                "levelled": levelled}))
                     tmp.replace(state_file)
                     del SKIPPED[-failed:]
-                    raise ReadingError(f"The voice could not read {failed} passages in a row. Start the queue again; if it fails "
-                                       "at the same place, try another voice or model.")
+                    raise ReadingError(voice_gave_up(failed))
                 audio = np.zeros(0, dtype=np.float32)
             else:
                 failed = 0
+                LAST_VOICE_ERROR[0] = None
             if levelled and len(audio):
                 with TIMINGS.time("level"):
                     audio = level(audio, rate)
@@ -1856,6 +1975,24 @@ def audio_seconds(path: Path) -> float:
         raise RuntimeError(f"Could not read the length of {path.name}")
     h, m, sec = found.groups()
     return int(h) * 3600 + int(m) * 60 + float(sec)
+
+
+AUDIO_TYPES = {".m4b": "audio/mp4", ".m4a": "audio/mp4", ".mp3": "audio/mpeg", ".wav": "audio/wav"}
+
+
+def m4b_chapters(path: Path) -> list[dict]:
+    """The chapter markers of an audiobook file, for the page's player: [{"title", "start"}], start in seconds.
+    Empty when ffmpeg is missing or says nothing it can be read from: the whole book still plays."""
+    exe = ffmpeg_exe()
+    if not exe:
+        return []
+    try:
+        out = subprocess.run([exe, "-hide_banner", "-i", str(path)], capture_output=True, text=True,
+                             encoding="utf-8", errors="replace", timeout=20).stderr
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    found = re.finditer(r"Chapter #\d+:\d+: start (\d+(?:\.\d+)?), end \d+(?:\.\d+)?(?:[ \t]*\n\s*Metadata:[ \t]*\n\s*title\s*: ([^\n]*))?", out)
+    return [{"title": (m.group(2) or "").strip() or str(k), "start": float(m.group(1))} for k, m in enumerate(found, 1)]
 
 
 def run_ffmpeg(command: list[str]) -> None:
@@ -1934,13 +2071,28 @@ def keep_awake():
             proc.terminate()
 
 
+def book_tags(book: Book) -> dict[str, str]:
+    """The audiobook's tags. ffmpeg's mp4 writer drops keys it does not know ("series"), so the series goes
+    into the standard ones players read: show, grouping "Name #2" and episode_id. The album stays the
+    title: a series there would merge the volumes into one album."""
+    tags = {"title": book.title, "artist": book.author, "album_artist": book.author, "album": book.title,
+            "genre": "Audiobook", "date": book.year}
+    if book.series:
+        tags.update(show=book.series, grouping=f"{book.series} #{book.volume}" if book.volume else book.series,
+                    episode_id=book.volume, track=book.volume if book.volume.isdigit() else "")   # trkn holds whole numbers only
+    if book.summary:
+        short = book.summary if len(book.summary) <= 255 else _cut(book.summary, 255)
+        tags.update(comment=book.summary, description=short, synopsis=book.summary)   # desc is limited to 255 characters
+    return {k: v for k, v in tags.items() if v}
+
+
 def build_m4b(files: list[tuple[str, Path]], target: Path, book: Book, cover: Path | None = None) -> None:
     """Join the chapter files into one audiobook file with chapter markers."""
     def esc(s: str) -> str:
         return re.sub(r"([=;#\\\n])", r"\\\1", s)
 
     tmp_target = target.with_name(".tmp-" + target.name)   # a good file is only replaced by a complete one
-    meta = [";FFMETADATA1", f"title={esc(book.title)}", f"artist={esc(book.author)}", f"album={esc(book.title)}", "genre=Audiobook"]
+    meta = [";FFMETADATA1", *(f"{k}={esc(v)}" for k, v in book_tags(book).items())]
     start = 0
     with tempfile.TemporaryDirectory() as tmp:
         listing = Path(tmp) / "list.txt"
@@ -2098,7 +2250,11 @@ class WorkerSynth:
         self._script.write_text(worker)
         self._command()                              # no uv: said now, before anything is read
         REPORT.log(f"Loading {label} ({', '.join(argv)}). The first use installs it and downloads the model.")
-        self._start()
+        try:
+            self._start()
+        except BaseException:
+            shutil.rmtree(self._dir, ignore_errors=True)    # never started: nobody will close it
+            raise
 
     def _command(self) -> list[str]:
         uv = shutil.which("uv")
@@ -2137,8 +2293,14 @@ class WorkerSynth:
     def _header(self, deadline: float | None) -> dict:
         line = self._read(1 << 16, deadline, line=True)
         if not line.strip():
+            try:                                     # how it ended, before it is stopped for good below
+                code = self.proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                code = None
             self._kill()                             # so that the next passage starts a new one
-            raise RuntimeError(f"{self.label} stopped. The reason is in the Terminal window, just above.")
+            if code in (-9, 137):                    # killed outright, not by us: what macOS does when memory runs out
+                raise MemoryError(f"{self.label} was stopped by macOS, most likely for lack of memory.")
+            raise VoiceCouldNotStart(f"{self.label} stopped.")
         header = json.loads(line)
         if header.get("error"):
             raise RuntimeError(header["error"])
@@ -2194,12 +2356,12 @@ WORKER_TIMEOUT = 300     # seconds a voice in its own process may stay silent on
 def worker_synth(model: str, language: str, voice: str | None) -> WorkerSynth:
     short = language.split("-")[0]
     if model == "pocket":
-        name, default_voice = POCKET.get(short) or POCKET["en"]
-        voice = voice or default_voice
+        name = (POCKET.get(short) or POCKET["en"])[0]
+        voice = voice or default_voice(model, language)
         # tokenizers 1.x dropped get_vocab_size, which pocket-tts 4.0.1 still calls while allowing any later version
         return WorkerSynth("Pocket TTS", "pocket|" + name + "|{voice}", POCKET_WORKER, ["pocket-tts", "tokenizers<1"],
                            [name, voice])
-    voice = voice or KYUTAI_VOICES.get(short) or KYUTAI_VOICES["en"]
+    voice = voice or default_voice(model, language)
     return WorkerSynth("Kyutai TTS", "kyutai|{voice}", KYUTAI_WORKER, ["moshi_mlx==0.2.12", "numpy", "sentencepiece"],
                        [short, voice])
 
@@ -2239,14 +2401,20 @@ def make_synth(args, language: str):
 # How fast each model reads, in "times real time". The starting values were measured on a
 # MacBook Pro M6; each real run on this machine replaces them, so estimates become its own.
 DEFAULT_SPEEDS = {"voxtral": 1.05, "voxtral-4bit": 2.7, "pocket": 5.4}
+# Measured on a MacBook Pro M1 with 8 GB, about 7 times slower for Pocket: an 8 GB Mac starts from
+# these, so that its first estimate is not a night too short. Kokoro has only this measure.
+SMALL_MAC_SPEEDS = {"pocket": 0.7, "voxtral-4bit": 0.4, "kokoro": 2.4, "voxtral": 0.3}
 SPEEDS_FILE = Path.home() / "Audiobooks" / ".speeds.json"
 
 
-def load_speeds() -> dict:
+def load_speeds(machine: dict | None = None) -> dict:
+    machine = machine or machine_info()
+    small = 0 < machine.get("memory_gb", 0) <= 8         # memory as a rough sign of an entry-level chip
+    base = dict(SMALL_MAC_SPEEDS) if small else {**SMALL_MAC_SPEEDS, **DEFAULT_SPEEDS}
     try:
-        return {**DEFAULT_SPEEDS, **json.loads(SPEEDS_FILE.read_text())}
+        return {**base, **json.loads(SPEEDS_FILE.read_text())}
     except (OSError, ValueError):
-        return dict(DEFAULT_SPEEDS)
+        return base
 
 
 def save_speed(model: str, speed: float) -> None:
@@ -2254,7 +2422,9 @@ def save_speed(model: str, speed: float) -> None:
         known = json.loads(SPEEDS_FILE.read_text())
     except (OSError, ValueError):
         known = {}
-    known[model] = round(speed, 2)
+    # halfway from the last measure: one night where the Mac slept does not ruin the estimate
+    before = known.get(model)
+    known[model] = round((before + speed) / 2 if isinstance(before, (int, float)) and before > 0 else speed, 2)
     try:
         SPEEDS_FILE.parent.mkdir(parents=True, exist_ok=True)
         SPEEDS_FILE.write_text(json.dumps(known))
@@ -2289,6 +2459,95 @@ def save_load_time(model: str, seconds: float) -> None:
 def synth_key(args, language: str) -> tuple:
     model = args.model or default_model(language)
     return (model, language.split("-")[0], args.speed, args.lang_code)    # the voice is not part of it: it can change
+
+
+def default_voice(model: str, language: str) -> str:
+    """The voice a model reads with when none is chosen: Synth.set_voice and worker_synth use it too."""
+    short, name = language.split("-")[0], model.lower()
+    if name == "pocket":
+        return (POCKET.get(short) or POCKET["en"])[1]
+    if name == "kyutai":
+        return KYUTAI_VOICES.get(short) or KYUTAI_VOICES["en"]
+    name = MODEL_ALIASES.get(name, name).lower()
+    if "kokoro" in name:
+        return (KOKORO.get(language) or KOKORO.get(short) or KOKORO["en"])[1]
+    if "voxtral" in name:
+        return VOXTRAL.get(short, "casual_female")
+    return ""
+
+
+def model_name(model: str) -> str:
+    """The page's short name of a model: the command line's full id and the page's alias compare equal."""
+    return next((alias for alias, full in MODEL_ALIASES.items() if full.lower() == model.lower()), model.lower())
+
+
+def reading_lang(language: str) -> str:
+    """The language of a reading key: its two letters. The region changes nothing in the sound once the voice is
+    chosen (a Kokoro voice carries its own: bf_emma is British), and the command line writes "fr-fr" where the page
+    writes "fr": the same reading must be told the same on both sides."""
+    return (language or "").lower().split("-")[0]
+
+
+def same_reading(made, key: dict) -> bool:
+    """Whether a chapter recorded with `made` was read as `key` would read it. Records written before the language
+    was cut to two letters ("fr-fr") still compare equal."""
+    return isinstance(made, dict) and ({**made, "lang": reading_lang(str(made.get("lang", "")))}
+                                       == {**key, "lang": reading_lang(key.get("lang", ""))})
+
+
+def reading_key(args, language: str) -> dict:
+    """What makes a chapter sound the way it does. Chapters made with another key are not mixed in one book."""
+    model = args.model or default_model(language)
+    voice = getattr(args, "voice", None) or default_voice(model, language)
+    key = {"model": model_name(model), "voice": voice, "lang": reading_lang(language),
+           "speed": float(args.speed or 1.0), "lang_code": args.lang_code or ""}
+    path = my_voice_path(voice) if "chatterbox" in MODEL_ALIASES.get(key["model"], key["model"]) else None
+    if path:
+        key["ref"] = path.stat().st_size          # a voice recorded again under the same name is another voice
+    return key
+
+
+MADE_WITH = ".made-with.json"                    # in a book's folder: the reading key of each finished chapter file
+
+
+def _made_record(out_dir: Path) -> dict:
+    try:
+        record = json.loads((out_dir / MADE_WITH).read_text())
+    except (OSError, ValueError):
+        return {}
+    return record if isinstance(record, dict) else {}
+
+
+def load_made_with(out_dir: Path) -> dict[str, dict]:
+    files = _made_record(out_dir).get("files")
+    return {k: v for k, v in files.items() if isinstance(v, dict)} if isinstance(files, dict) else {}
+
+
+def load_read_again(out_dir: Path) -> set[int]:
+    """Chapters moved to the Trash for another voice and not read again yet: a Stop must not lose them."""
+    again = _made_record(out_dir).get("again")
+    return {n for n in again if isinstance(n, int) and not isinstance(n, bool)} if isinstance(again, list) else set()
+
+
+def save_made_with(out_dir: Path, files: dict[str, dict], again: set[int] | None = None) -> None:
+    if again is None:
+        again = load_read_again(out_dir)
+    tmp = out_dir / (MADE_WITH + ".tmp")
+    tmp.write_text(json.dumps({"version": 1, "files": files, "again": sorted(again)}, ensure_ascii=False, indent=1))
+    tmp.replace(out_dir / MADE_WITH)
+
+
+def to_trash(path: Path) -> None:
+    """Hours of audio stay recoverable: into the Trash, or deleted if the Trash cannot take it (another disk)."""
+    trash = Path.home() / ".Trash"
+    try:
+        trash.mkdir(exist_ok=True)
+        dest = trash / path.name
+        if dest.exists():
+            dest = trash / f"{path.stem} {time.strftime('%H.%M.%S')}{path.suffix}"
+        os.replace(path, dest)
+    except OSError:
+        path.unlink(missing_ok=True)
 
 
 FRONT_MATTER = re.compile(r"^(copyright|page de copyright|pr[ée]sentation|(ouvrages |livres )?du m[êe]me auteur|des m[êe]mes auteurs|"
@@ -2350,8 +2609,113 @@ def outside_story(chapters: list[Chapter]) -> set[int]:
     return {i + 1 for i, e in enumerate(extra) if e and (i < story[0] or i > story[-1])}
 
 
-def default_out(book: Book) -> Path:
-    return Path.home() / "Audiobooks" / safe_name(book.title)
+def file_key(path: Path) -> str:
+    """A short hash of the file's bytes ("" if it cannot be read). Not hashlib.file_digest: Python 3.11 only."""
+    h = hashlib.sha256()
+    try:
+        with open(path, "rb") as f:
+            for block in iter(lambda: f.read(1 << 20), b""):
+                h.update(block)
+    except OSError:
+        return ""
+    return h.hexdigest()[:16]
+
+
+MARKER = ".book2audio.json"                          # in a book's folder: which book it belongs to (hidden in Finder)
+OLD_CHAPTER = re.compile(r"^\d{2,} - .+\.(m4a|mp3|wav)$")
+
+
+def claim_folder(out: Path, book: Book) -> None:
+    """Mark a folder of ~/Audiobooks as this book's. Never rewrites a mark, and leaves a folder chosen with -o as it is."""
+    if not book.key or out.parent != Path.home() / "Audiobooks" or (out / MARKER).exists():
+        return
+    try:
+        (out / MARKER).write_text(json.dumps({"key": book.key, "title": book.title, "author": book.author}, ensure_ascii=False))
+    except OSError:
+        pass
+
+
+def folder_owner(folder: Path, book: Book) -> bool | None:
+    """True: this book's folder. False: another book's, or it may be (never written over). None: free."""
+    if not folder.is_dir():
+        return None
+    try:
+        key = json.loads((folder / MARKER).read_text()).get("key")
+        if book.key and isinstance(key, str):
+            return key == book.key
+    except (OSError, ValueError, AttributeError):
+        pass                                         # no mark, or a damaged one: look at what the folder holds
+    source = next(folder.glob(".source.*"), None)    # made by the page before the mark existed
+    if source is not None:
+        return file_key(source) == book.key
+    # made by the command line before the mark existed: its chapter files are this book's only if their names all are,
+    # and if the book named in their tags is this one. Names alone are not enough ("Chapitre 1" is in many books):
+    # when the tags cannot tell, the folder counts as another book's, so that no audio is ever written over.
+    chapters = sorted(p.name for p in folder.iterdir() if OLD_CHAPTER.match(p.name))
+    if not chapters:
+        return None
+    mine = {chapter_target(folder, n, c, ext).name for n, c in enumerate(book.chapters, 1) for ext in ("m4a", "mp3", "wav")}
+    if not set(chapters) <= mine:
+        return False
+    tags = next((t for name in chapters if (t := audio_tags(folder / name))), None)
+    return bool(tags and book.author and tags.get("album", "").strip() == book.title.strip()
+                and tags.get("artist", "").strip() == book.author.strip())
+
+
+def audio_tags(path: Path) -> dict[str, str]:
+    """The tags of an audio file (album, artist...), read by ffmpeg. Empty when there are none or they cannot be read."""
+    try:
+        done = subprocess.run([ffmpeg_exe(), "-v", "error", "-i", str(path), "-f", "ffmetadata", "-"],
+                              capture_output=True, timeout=30)
+    except (OSError, ValueError, TypeError, subprocess.SubprocessError):
+        return {}
+    if done.returncode:
+        return {}
+    tags: dict[str, str] = {}
+    unescape = lambda t: re.sub(r"\\(.)", r"\1", t, flags=re.S)          # a backslash escapes = ; # \ and a line end
+    for line in re.findall(r"(?:\\.|[^\\\n])+", done.stdout.decode("utf-8", errors="replace"), flags=re.S):
+        if line.startswith("["):                     # a chapter or a stream: only the file's own tags
+            break
+        pair = re.fullmatch(r"((?:\\.|[^\\=])*)=(.*)", line, flags=re.S)
+        if pair and not line.startswith((";", "#")):
+            tags.setdefault(unescape(pair[1]).lower(), unescape(pair[2]))
+    return tags
+
+
+def default_out(book: Book, reserved: dict[str, str] | None = None) -> Path:
+    """~/Audiobooks/<title>, unless another book holds it: then <title> - <author>, then <title> (<hash>).
+    `reserved`: folders already promised to other open books (folder -> their key)."""
+    root = Path.home() / "Audiobooks"
+    base = safe_name(book.title)
+    names = [base]
+    if book.author:
+        names.append(safe_name(f"{base} - {book.author}"))
+    if book.key:
+        names.append(f"{base[:70].strip()} ({book.key[:6]})")
+    names = list(dict.fromkeys(names))               # a title cut at 80 characters may make two names the same
+    for name in names:                               # a folder already holding this book: carry on there
+        if folder_owner(root / name, book) is True:
+            return root / name
+    reserved = reserved or {}
+
+    def free(p: Path) -> bool:
+        return folder_owner(p, book) is None and reserved.get(str(p), book.key) == book.key
+    for name in names:
+        if free(root / name):
+            return root / name
+    n = 2                                            # every name taken: hardly ever happens
+    while not free(root / f"{names[-1]} {n}") and folder_owner(root / f"{names[-1]} {n}", book) is not True:
+        n += 1
+    return root / f"{names[-1]} {n}"
+
+
+def m4b_name(title: str, out_dir: Path) -> str:
+    """The audiobook is named like its folder ("Tome 1 - Dupont.m4b"), so two books never share a name in iCloud."""
+    base = safe_name(title)
+    # the names default_out gives: <title>, <title> - <author>, and <title cut at 70> (<key>), with a number at worst
+    mine = out_dir.parent == Path.home() / "Audiobooks" and (
+        out_dir.name.startswith(base) or re.fullmatch(re.escape(base[:70].strip()) + r" \([0-9a-f]{6}\)( \d+)?", out_dir.name))
+    return (out_dir.name if mine else base) + ".m4b"
 
 
 def chapter_target(out_dir: Path, n: int, chapter: Chapter, fmt: str) -> Path:
@@ -2366,7 +2730,7 @@ def run_preview(book: Book, chapter_number: int, language: str, args, out_dir: P
     target = out_dir / f"preview.{fmt}"
     pcm = out_dir / ".tmp-preview.pcm"
     script = build_script(sample, not args.no_titles, language, args.plain)
-    synth = make_synth(args, language)
+    synth = start_voice(args, language)
     _, _, rate = render_chapter(synth, script, pcm, Tracker(script_chars(script)), resume=False)
     encode(pcm, rate, target, {"title": "Preview"})
     REPORT.log(f"Preview written to {target}")
@@ -2588,7 +2952,7 @@ def run_voice_samples(model: str, language: str, voices: list[str], args) -> Non
         stem = voice_stem(model, short, voice)
         REPORT.voices(k, len(voices), label, stem)
         try:
-            synth = make_synth(argparse.Namespace(**{**vars(args), "model": model, "voice": voice}), short)
+            synth = start_voice(argparse.Namespace(**{**vars(args), "model": model, "voice": voice}), short)
             pcm = VOICE_DIR / f".tmp-{stem}.pcm"
             _, _, rate = render_chapter(synth, script, pcm, None, resume=False)
             encode(pcm, rate, VOICE_DIR / f"{stem}.{fmt}", {"title": f"{names.get(voice, voice)} ({label})", "artist": "book2audio"})
@@ -2662,7 +3026,7 @@ def recommend(language: str, machine: dict | None = None) -> dict:
     """Which models suit this machine for this language, and the one to pick."""
     machine = machine or machine_info()
     short = language.split("-")[0]
-    speeds = load_speeds()
+    speeds = load_speeds(machine)
     rows = []
     for model, spec in MODELS.items():
         fit = model_fit(model, machine)
@@ -2673,7 +3037,7 @@ def recommend(language: str, machine: dict | None = None) -> dict:
     usable = {r["model"]: r for r in rows if r["speaks"]}
     best = next((m for m in order if m in usable and usable[m]["fit"] == "fits"), None) \
         or next((m for m in order if m in usable and usable[m]["fit"] == "tight"), None) or "pocket"
-    return {"chip": machine["chip"], "memory_gb": machine["memory_gb"], "models": rows, "recommended": best}
+    return {"chip": machine["chip"], "memory_gb": machine["memory_gb"], "models": rows, "recommended": best, "order": order}
 
 
 def print_check(language: str) -> None:
@@ -2813,7 +3177,7 @@ def run_compare(sample: Chapter, language: str, args, out_dir: Path, models: lis
             opts = argparse.Namespace(**{**vars(args), "model": model, "voice": None})
             lang = "en" if model == "kokoro" and language.startswith("en") else language
             started = time.time()
-            synth = make_synth(opts, lang)
+            synth = start_voice(opts, lang)
             row["load_s"] = round(time.time() - started, 1)
             pcm = out_dir / f".tmp-{prefix}-{model}.pcm"
             started = time.time()
@@ -2833,8 +3197,8 @@ def run_compare(sample: Chapter, language: str, args, out_dir: Path, models: lis
         except KeyboardInterrupt:
             raise
         except BaseException as e:                   # one model failing must not hide the others
-            row["error"] = (str(e) if isinstance(e, SystemExit) else f"{type(e).__name__}: {e}")[:300]
-            REPORT.log(f"{row['label']} failed: {row['error']}")
+            row["error"], detail = plain_failure(e), failure_detail(e)
+            REPORT.log(f"{row['label']} failed: {row['error']}" + (f" Technical detail: {detail}" if detail else ""))
         REPORT.compare(results, "")
     REPORT.log(f"Listen to the {prefix}-*.{fmt} files in {out_dir}")
     return results
@@ -2843,6 +3207,24 @@ def run_compare(sample: Chapter, language: str, args, out_dir: Path, models: lis
 BYTES_PER_SECOND = {"m4a": 8000, "mp3": 16000, "wav": 48000}
 PCM_BYTES_PER_SECOND = 48000                         # the raw audio of the chapter being read, before it is encoded
 DISK_FULL = "The disk is full. Free up some space, then start the queue again: everything read so far is kept."
+# What a failure means for the reader, and what to do. The page has each one in French: same text, word for word.
+NO_MEMORY = ("This Mac ran out of memory for this voice. Quit the other apps, then try again: everything read so far is kept. "
+             "If it happens again, choose a lighter voice model.")
+NO_NETWORK = ("The voice model could not be downloaded. Check that this Mac is connected to the internet, then try again. "
+              "It is downloaded only once.")
+VOICE_DID_NOT_START = ("The voice could not start. Restart book2audio, then try again: everything read so far is kept. "
+                       "If it fails again, choose another voice model.")
+VOICE_STUCK = ("The voice got stuck several times in a row. Restart book2audio, then try again: it goes on where it stopped. "
+               "If it gets stuck at the same place, choose another voice or model.")
+NO_FFMPEG = ("A part of book2audio that writes the audio files (ffmpeg) is missing. Install book2audio again, as the first "
+             "time, then try again: everything read so far is kept.")
+BOOK_UNREADABLE = ("This book file could not be opened: it may be damaged or protected (DRM). Try another copy of the book, "
+                   "ideally an EPUB without DRM.")
+BOOK_GONE = "The copy of this book that book2audio keeps is missing. Remove the book from the queue, then drop it again."
+SOMETHING_WENT_WRONG = ("An unexpected problem stopped this book. Try again: everything read so far is kept. If it fails "
+                        "again, restart book2audio, then try another voice model.")
+NO_TEXT = ("No readable text found in this book: it is protected (DRM) or made of scanned images. Use an EPUB without DRM, "
+           "or a PDF whose text can be selected.")
 
 
 def size_text(n: float) -> str:
@@ -2875,6 +3257,73 @@ def disk_full(error: BaseException, folder: Path) -> bool:
         return False
 
 
+# Network failures of huggingface_hub, requests, httpx and urllib, known by name so that none of them need be imported.
+NETWORK_ERRORS = {"ConnectionError", "ConnectError", "ConnectTimeout", "ReadTimeout", "Timeout", "MaxRetryError",
+                  "NewConnectionError", "NameResolutionError", "LocalEntryNotFoundError", "OfflineModeIsEnabled",
+                  "URLError", "gaierror"}
+MEMORY_WORDS = ("[metal::malloc]", "insufficient memory", "out of memory", "outofmemory")
+
+
+def failure_chain(error: BaseException) -> list[BaseException]:
+    """The error and what caused it, cause first then context, at most 10 deep."""
+    chain: list[BaseException] = []
+    while error is not None and len(chain) < 10 and all(error is not e for e in chain):
+        chain.append(error)
+        error = error.__cause__ or error.__context__
+    return chain
+
+
+def out_of_memory(e: BaseException) -> bool:
+    return (isinstance(e, MemoryError) or isinstance(e, OSError) and e.errno == errno.ENOMEM
+            or any(w in str(e).lower() for w in MEMORY_WORDS))
+
+
+def network_down(e: BaseException) -> bool:
+    if isinstance(e, (BrokenPipeError, ConnectionResetError)):     # the pipe to a voice process, not the internet
+        return False
+    text = str(e).lower()
+    return (any(c.__name__ in NETWORK_ERRORS for c in type(e).__mro__)
+            or any(w in text for w in ("huggingface.co", "check your connection", "name resolution")))
+
+
+def plain_failure(error: BaseException, folder: Path | None = None, opening: bool = False) -> str:
+    """What a failure means for the reader and what to do, in plain words. The technical
+    detail goes to the log: the most useful answer comes first, the generic one last."""
+    if isinstance(error, ReadingError) or isinstance(error, SystemExit) and isinstance(error.code, str):
+        return str(error)[:300]                      # already plain (Calibre's own words may follow)
+    chain = failure_chain(error)
+    full = (errno.ENOSPC, getattr(errno, "EDQUOT", errno.ENOSPC))
+    if any(isinstance(e, OSError) and e.errno in full or folder is not None and disk_full(e, folder) for e in chain):
+        return DISK_FULL
+    if any(out_of_memory(e) for e in chain):
+        return NO_MEMORY
+    if any(isinstance(e, (FileNotFoundError, PermissionError)) and "ffmpeg" in str(e.filename or "")
+           or isinstance(e, TypeError) and not ffmpeg_exe() for e in chain):
+        return NO_FFMPEG
+    if any(network_down(e) for e in chain):
+        return NO_NETWORK
+    if opening:
+        return BOOK_GONE if any(isinstance(e, FileNotFoundError) for e in chain) else BOOK_UNREADABLE
+    if any(isinstance(e, VoiceCouldNotStart) for e in chain):
+        return VOICE_DID_NOT_START
+    if any(isinstance(e, VoiceHung) for e in chain):
+        return VOICE_STUCK
+    return SOMETHING_WENT_WRONG
+
+
+def technical(error: BaseException) -> str:
+    return f"{type(error).__name__}: {error}"[:500]
+
+
+def failure_detail(error: BaseException) -> str:
+    """The technical side of a failure, for the log: its cause when the failure is already said
+    plainly (the disk is full, from an OSError), and nothing when the plain words are all there is."""
+    if isinstance(error, (SystemExit, ReadingError)):
+        cause = error.__cause__ or error.__context__
+        return technical(cause) if cause is not None else ""
+    return technical(error)
+
+
 def copy_to_icloud(target: Path) -> str:
     """Copy the audiobook to iCloud Drive. Returns what went wrong, if anything: the book itself is fine either way."""
     if not ICLOUD.exists():
@@ -2897,11 +3346,51 @@ def copy_to_icloud(target: Path) -> str:
     return ""
 
 
+def start_again_if_another_voice(book: Book, out_dir: Path, key: dict) -> tuple[str, list[int]]:
+    """Chapters made with another voice, model or speed are never mixed with this reading in one audiobook:
+    they go to the Trash, with the audiobook built from them, and the book is read again.
+    Returns the note to show and the chapters moved to the Trash, which must be read again with this voice."""
+    made, waiting = load_made_with(out_dir), load_read_again(out_dir)
+    waiting = {n for n in waiting if 1 <= n <= len(book.chapters)}
+    # A file with no record (a folder made before the record existed, or copied in) counts as this voice:
+    # audio is never thrown away on a guess.
+    old = [out_dir / name for name, k in made.items() if not same_reading(k, key) and (out_dir / name).exists()]
+    if not old:
+        return "", sorted(waiting)                   # chapters trashed by an earlier run that was stopped
+    numbers = {chapter_target(out_dir, n, c, ext).name: n for n, c in enumerate(book.chapters, 1) for ext in ("m4a", "mp3", "wav")}
+    trashed = sorted({numbers[p.name] for p in old if p.name in numbers} | waiting)
+    books = {out_dir / m4b_name(book.title, out_dir), out_dir / f"{safe_name(book.title)}.m4b"}
+    for path in old + [p for p in books if p.exists()]:
+        to_trash(path)
+    for path in [*out_dir.glob(".tmp-*.pcm"), *out_dir.glob(".tmp-*.json")]:
+        path.unlink(missing_ok=True)                 # raw audio of a chapter begun with the other voice: of no use
+    save_made_with(out_dir, {name: k for name, k in made.items() if same_reading(k, key)}, set(trashed))
+    REPORT.log(f"Another voice was used before: {len(old)} chapter{'s' if len(old) > 1 else ''} moved to the Trash, "
+               "the book is read again from the start.")
+    return "Read again with this voice: the chapters made with the previous voice were moved to the Trash.", trashed
+
+
+def start_voice(args, language: str):
+    """The voice, or VoiceCouldNotStart: a model that cannot load is said plainly, its cause kept for the log."""
+    try:
+        return make_synth(args, language)
+    except (Stopped, KeyboardInterrupt, SystemExit):
+        raise
+    except Exception as e:
+        raise VoiceCouldNotStart(technical(e)) from e
+
+
 def run_book(book: Book, selection: list[int], language: str, args, out_dir: Path) -> list[str]:
     """Read the chosen chapters and build the audiobook. Returns notes on what went less well."""
     fmt = pick_format(args.format)
     out_dir.mkdir(parents=True, exist_ok=True)
+    claim_folder(out_dir, book)                      # from now on, another book with this title goes elsewhere
     read_titles = not args.no_titles
+    key = reading_key(args, language)
+    again, trashed = start_again_if_another_voice(book, out_dir, key)
+    # The chapters just moved to the Trash are read again too: a book is never rebuilt from only the chapters ticked now.
+    if trashed:
+        selection = sorted(set(selection) | set(trashed))
     todo = [n for n in selection if not chapter_target(out_dir, n, book.chapters[n - 1], fmt).exists()]
     for n in selection:
         if n not in todo:
@@ -2933,7 +3422,7 @@ def run_book(book: Book, selection: list[int], language: str, args, out_dir: Pat
                 if chapter_target(out_dir, n, c, fmt).exists()]
         if args.no_m4b or fmt != "m4a" or not done:
             return None
-        target = out_dir / f"{safe_name(book.title)}.m4b"
+        target = out_dir / m4b_name(book.title, out_dir)
         cover = None
         if book.cover:
             cover = out_dir / f"cover{book.cover_ext}"
@@ -2951,6 +3440,11 @@ def run_book(book: Book, selection: list[int], language: str, args, out_dir: Pat
     def encode_timed(pcm, rate, target, tags):
         with TIMINGS.time("encode"):
             encode(pcm, rate, target, tags)
+        # Only this one encoding thread writes the record during a run; a failed encoding records nothing.
+        made = load_made_with(out_dir)
+        made[target.name] = key
+        number = target.name.split(" - ", 1)[0]       # "02 - Le fleuve.m4a": chapter 2 is read again
+        save_made_with(out_dir, made, load_read_again(out_dir) - ({int(number)} if number.isdigit() else set()))
 
     def finish_pending(wait: bool = True) -> None:
         """The chapters written so far are said to be finished; an encoding that failed stops the reading now."""
@@ -2978,7 +3472,7 @@ def run_book(book: Book, selection: list[int], language: str, args, out_dir: Pat
     with keep_awake():
         try:
             with TIMINGS.time("load"):
-                synth = make_synth(args, language) if todo else None
+                synth = start_voice(args, language) if todo else None
             reading_from = time.time()
             if todo and not loaded and not DOWNLOADED:
                 save_load_time(model, reading_from - started)    # shown the next time this model loads
@@ -2992,7 +3486,8 @@ def run_book(book: Book, selection: list[int], language: str, args, out_dir: Pat
                 finish_pending()
                 pending.append((n, encoder.submit(encode_timed, pcm, rate, chapter_target(out_dir, n, chapter, fmt),
                                                   {"title": chapter.title, "album": book.title, "artist": book.author,
-                                                   "track": str(n), "genre": "Audiobook"})))
+                                                   "track": str(n), "genre": "Audiobook", "date": book.year,
+                                                   "album_artist": book.author})))
             finish_pending()
         except (Stopped, KeyboardInterrupt):
             settle()                                 # the chapter read just before is still written
@@ -3019,7 +3514,7 @@ def run_book(book: Book, selection: list[int], language: str, args, out_dir: Pat
         if audio_seconds > 120:                      # long enough to be a fair measure of this machine
             # the reading pace alone: the model load is shown, and counted, on its own
             save_speed(model, audio_seconds / max(time.time() - reading_from, 1))
-    notes = []
+    notes = [again]
     if SKIPPED:
         notes.append(f"{len(SKIPPED)} passage{'s' if len(SKIPPED) > 1 else ''} the voice could not read "
                      f"{'were' if len(SKIPPED) > 1 else 'was'} left out.")
@@ -3071,7 +3566,8 @@ def open_book(path: Path, min_chars: int) -> Book:
     except (zipfile.BadZipFile, KeyError, ET.ParseError, AttributeError):
         sys.exit(f"{path.name} is not a readable EPUB file.")
     if not book.chapters:
-        sys.exit("No readable text found in this book (DRM-protected, or made of scanned images?).")
+        sys.exit(NO_TEXT)
+    book.key = file_key(path)                        # of the file as given: its .source copy in the folder has the same
     return book
 
 
@@ -3079,7 +3575,7 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Turn an ebook into one audio file per chapter, with a local voice model.")
     ap.add_argument("book", type=Path, nargs="?", help="EPUB, AZW3, MOBI or PDF file without DRM")
     ap.add_argument("--ui", action="store_true", help="open the simple web page instead of using the command line")
-    ap.add_argument("-o", "--out", type=Path, help="output folder (default: ~/Audiobooks/<book title>)")
+    ap.add_argument("-o", "--out", type=Path, help="output folder (default: ~/Audiobooks/<book title>, or <book title> - <author> if another book has that title)")
     ap.add_argument("--list", action="store_true", help="show the chapters and stop")
     ap.add_argument("--chapters", help='which chapters to read, e.g. "1-3,7" (numbers from --list)')
     ap.add_argument("--preview", action="store_true", help="read only about one minute, to judge the voice")
@@ -3132,6 +3628,8 @@ def main(argv: list[str] | None = None) -> int:
     language = (args.lang or book.language or "en").lower()
     total_chars = sum(book.chapters[n - 1].chars for n in selection)
     print(f"{book.title}" + (f", {book.author}" if book.author else "") + f"  [{language}]")
+    if book.series:
+        print(f"Series: {book.series}" + (f", volume {book.volume}" if book.volume else ""))
     for n, c in enumerate(book.chapters, 1):
         mark = " " if n in selection else "-"
         print(f" {mark}{n:3d}. {c.title[:70]:70s} ~{c.chars / 900:4.0f} min")   # ~900 characters per minute read aloud
@@ -3244,6 +3742,9 @@ PAGE = r"""<!doctype html>
   .q.error .note { color:var(--danger); }
   .q .hint { grid-column:2 / 4; font-size:13px; color:var(--soft); } .q .hint.warn { color:var(--danger); }
   .row { display:flex; gap:10px; flex-wrap:wrap; align-items:center; margin-top:14px; }
+  #listen { display:grid; gap:8px; margin-top:14px; padding:12px 14px; border:1px solid var(--line); border-radius:8px; background:var(--bg); }
+  #listen .lhead { display:flex; gap:12px; align-items:baseline; } #listen .t { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  #lclose, #lnote { font-size:13px; } #lplayer { width:100%; }
 
   /* Add a book */
   #drop { border:1px dashed var(--faint); border-radius:10px; text-align:center; padding:44px 20px; cursor:pointer; color:var(--soft); transition:border-color .12s, background .12s; }
@@ -3259,7 +3760,7 @@ PAGE = r"""<!doctype html>
   /* The book being set up */
   .book-head { display:flex; justify-content:space-between; gap:16px; align-items:flex-start; }
   .book-head > div { min-width:0; }
-  #meta { color:var(--soft); font-size:13px; margin-top:2px; }
+  #meta, #series { color:var(--soft); font-size:13px; margin-top:2px; }
   .settings { display:grid; grid-template-columns:minmax(0, 1fr) minmax(0, 1.5fr); gap:12px; margin-top:18px; align-items:end; }
   .vhead { display:flex; gap:4px 14px; align-items:baseline; flex-wrap:wrap; margin-top:14px; font-size:12px; color:var(--soft); }
   .vhead a { margin-left:auto; font-size:13px; }
@@ -3292,6 +3793,7 @@ PAGE = r"""<!doctype html>
   .with-cover { display:flex; gap:14px; align-items:center; min-width:0; } .with-cover > div { min-width:0; }
   #summary { margin-top:16px; padding:12px 14px; border-radius:8px; background:var(--raise); font-size:13px; }
   #summary b { font-weight:600; }
+  #again { margin:8px 0 0; font-size:13px; color:var(--danger); }
   #plan { display:flex; gap:10px 34px; align-items:end; flex-wrap:wrap; margin-top:18px; padding:12px 16px; border:1px solid var(--line); border-radius:8px; background:var(--bg); }
   #plan div { display:grid; gap:2px; min-width:0; } #plan span { font-size:12px; color:var(--soft); } #plan b { font-size:14px; font-weight:600; overflow-wrap:anywhere; }
   #plan a { margin-left:auto; font-size:13px; }
@@ -3381,6 +3883,12 @@ PAGE = r"""<!doctype html>
   <section id="queue" class="panel hide">
     <h3>Queue</h3>
     <div id="qlist"></div>
+    <div id="listen" class="hide">
+      <div class="lhead"><b class="t" id="ltitle"></b><a id="lclose" href="#">Close</a></div>
+      <label class="field" id="lchapwrap">Chapter<select id="lchap"></select></label>
+      <audio id="lplayer" controls preload="metadata"></audio>
+      <span class="soft" id="lnote">Starts again where you stopped listening.</span>
+    </div>
     <div class="row">
       <button id="qstart" class="main">Start reading</button>
       <span id="qnote" class="soft" style="font-size:13px"></span>
@@ -3396,7 +3904,7 @@ PAGE = r"""<!doctype html>
     <div id="tabs" role="tablist" aria-label="Books to set up" class="hide"></div>
     <p id="tabnote" class="hide"></p>
     <div class="book-head">
-      <div class="with-cover"><img id="bookcover" class="cover hide" alt=""><span id="bookph" class="cover ph" aria-hidden="true"><svg viewBox="0 0 64 64" width="30" height="30"><path d="M13 30 V34 M22 26 V38 M42 26 V38 M51 30 V34" fill="none" stroke="var(--glyph)" stroke-width="6" stroke-linecap="square"/><rect x="28" y="20" width="8" height="24" fill="#8C52EE"/></svg></span><div><h2 id="title"></h2><div id="meta"></div></div></div>
+      <div class="with-cover"><img id="bookcover" class="cover hide" alt=""><span id="bookph" class="cover ph" aria-hidden="true"><svg viewBox="0 0 64 64" width="30" height="30"><path d="M13 30 V34 M22 26 V38 M42 26 V38 M51 30 V34" fill="none" stroke="var(--glyph)" stroke-width="6" stroke-linecap="square"/><rect x="28" y="20" width="8" height="24" fill="#8C52EE"/></svg></span><div><h2 id="title"></h2><div id="series" class="hide"></div><div id="meta"></div></div></div>
       <button id="closebook" class="quiet" aria-label="Close this book">Close</button>
     </div>
     <div id="plan"><div><span>Language</span><b id="planlang"></b></div><div><span>Voice</span><b id="planvoice"></b></div><div><span>Model</span><b id="planmodel"></b></div><a id="change" aria-expanded="false" aria-controls="opts">Change</a></div>
@@ -3420,6 +3928,7 @@ PAGE = r"""<!doctype html>
       <div class="optrow"><button id="compare">Compare models</button><button id="folder" class="quiet">Open folder</button></div>
     </div>
     <div id="summary"></div>
+    <p id="again" class="hide">Some chapters were made with another voice. With this voice the book is read again, and the old chapters go to the Trash.</p>
     <div class="pick"><h3>Chapters</h3><a id="all">All chapters</a><a id="todo">Only those not done</a><a id="none">None</a></div>
     <div id="chapters"></div>
     <div class="icloud" id="icloud"><label class="check"><input type="checkbox" id="iphone" checked> Also send it to my iPhone (iCloud Drive)</label>
@@ -3449,6 +3958,10 @@ const MODELS_FR = { "Natural (Voxtral 4-bit)":"Naturel (Voxtral 4-bit)", "Natura
   "Kyutai TTS (experimental)":"Kyutai TTS (expérimental)", "Light, on the CPU (Pocket TTS)":"Léger, sur le processeur (Pocket TTS)",
   "Fast (Kokoro)":"Rapide (Kokoro)", "Your own voice (experimental)":"Votre propre voix (expérimental)" };
 const WORDS = { ...MODELS_FR,
+  "The voice models need a Mac with Apple Silicon (M1 or later): mlx-audio is not available here.":
+    "Les modèles de voix demandent un Mac avec une puce Apple (M1 ou plus récent) : mlx-audio n'est pas disponible ici.",
+  "Reading PDF files needs the pypdfium2 package. Update book2audio, or run:  uv tool install --force book2audio":
+    "La lecture des fichiers PDF demande le module pypdfium2. Mettez book2audio à jour, ou lancez :  uv tool install --force book2audio",
   "The disk is full. Free up some space, then start the queue again: everything read so far is kept.":
     "Le disque est plein. Libérez de la place, puis relancez la file : tout ce qui a déjà été lu est gardé.",
   "Not copied to iCloud Drive: it is not enabled on this Mac.": "Pas copié dans iCloud Drive : il n'est pas activé sur ce Mac.",
@@ -3488,13 +4001,21 @@ const WORDS = { ...MODELS_FR,
   "This browser cannot record. Choose a recording instead.":"Ce navigateur ne peut pas enregistrer. Choisissez plutôt un enregistrement.",
   "The microphone is not available. Allow it for this page, or choose a recording instead.":"Le micro n'est pas disponible. Autorisez-le pour cette page, ou choisissez plutôt un enregistrement.",
   "Chapters":"Chapitres", "All chapters":"Tous les chapitres", "Only those not done":"Seulement ceux qui restent", "None":"Aucun",
-  "done":"fait", "front matter":"pages liminaires",
+  "done":"fait", "front matter":"pages liminaires", "other voice":"autre voix",
+  "Some chapters were made with another voice. With this voice the book is read again, and the old chapters go to the Trash.":"Certains chapitres ont été faits avec une autre voix. Avec cette voix, le livre est relu et les anciens chapitres vont à la corbeille.",
+  "Read again with this voice: the chapters made with the previous voice were moved to the Trash.":"Relu avec cette voix : les chapitres faits avec la voix précédente ont été mis à la corbeille.",
   "Its speed on this Mac is not known yet: run a comparison to measure it.":"Sa vitesse sur ce Mac n'est pas encore connue : lancez une comparaison pour la mesurer.",
+  "That is more than a night.":"C'est plus d'une nuit.",
+  "It carries on over the next nights: stop it in the morning and start it again in the evening, it resumes where it was.":
+    "La lecture continue les nuits suivantes : arrêtez-la le matin et relancez-la le soir, elle reprend là où elle en était.",
   "Tick at least one chapter.":"Cochez au moins un chapitre.", "Add a voice first: this model reads with a voice you give it.":"Ajoutez d'abord une voix : ce modèle lit avec une voix que vous lui donnez.",
   "Also send it to my iPhone (iCloud Drive)":"L'envoyer aussi sur mon iPhone (iCloud Drive)", "What does this do?":"À quoi ça sert ?",
   "When the book is finished, its audiobook file (.m4b) is copied to iCloud Drive, in a folder named Audiobooks. From there it appears on your iPhone and your other Apple devices: open the Files app, then iCloud Drive, then Audiobooks. The original stays on this Mac.":
     "Quand le livre est terminé, son fichier de livre audio (.m4b) est copié dans iCloud Drive, dans un dossier nommé Audiobooks. Il apparaît alors sur votre iPhone et vos autres appareils Apple : ouvrez l'app Fichiers, puis iCloud Drive, puis Audiobooks. L'original reste sur ce Mac.",
   "Play a 1-minute preview":"Écouter un aperçu d'une minute", "Compare models":"Comparer les modèles", "Open folder":"Ouvrir le dossier", "Remove":"Retirer",
+  "Play the audiobook":"Écouter le livre audio", "Chapter":"Chapitre", "Starts again where you stopped listening.":"Reprend là où vous vous étiez arrêté.",
+  "This audiobook could not be played here. Open its folder to find the .m4b file.":"Ce livre audio n'a pas pu être lu ici. Ouvrez son dossier pour trouver le fichier .m4b.",
+  "No audio yet for this book.":"Pas encore d'audio pour ce livre.",
   "Add to the queue":"Ajouter à la file", "Same passage, each model, timed on this Mac":"Même passage, chaque modèle, chronométré sur ce Mac",
   "Waiting":"En attente", "Reading now":"Lecture en cours", "Ready":"Prêt", "Failed":"Échec",
   "Copied to iCloud Drive. On your iPhone: Files, iCloud Drive, Audiobooks, then open the .m4b file in an audiobook player.":
@@ -3520,15 +4041,35 @@ Object.keys(LANGS).forEach(k => { WORDS[k] = LANGS[k][0].toUpperCase() + LANGS[k
 Object.assign(WORDS, { Woman:"Femme", Man:"Homme", Casual:"Décontracté", Cheerful:"Enjoué", Default:"Par défaut", Neutral:"Neutre",
   "Reading...":"Lecture...", "This book is no longer open. Drop it again.":"Ce livre n'est plus ouvert. Déposez-le à nouveau.",
   "The queue has just changed. Try again.":"La file vient de changer. Réessayez.",
-  "No readable text found in this book (DRM-protected, or made of scanned images?).":"Aucun texte lisible dans ce livre (protégé par DRM, ou fait d'images scannées ?)." });
+  "No readable text found in this book: it is protected (DRM) or made of scanned images. Use an EPUB without DRM, or a PDF whose text can be selected.":
+    "Aucun texte lisible dans ce livre : il est protégé (DRM) ou fait d'images scannées. Utilisez un EPUB sans DRM, ou un PDF dont le texte peut être sélectionné.",
+  // why a book failed, and what to do (NO_MEMORY, NO_NETWORK... in the Python code: the same words)
+  "This Mac ran out of memory for this voice. Quit the other apps, then try again: everything read so far is kept. If it happens again, choose a lighter voice model.":
+    "Ce Mac a manqué de mémoire pour cette voix. Quittez les autres applications, puis réessayez : tout ce qui a déjà été lu est gardé. Si cela recommence, choisissez un modèle de voix plus léger.",
+  "The voice model could not be downloaded. Check that this Mac is connected to the internet, then try again. It is downloaded only once.":
+    "Le modèle de voix n'a pas pu être téléchargé. Vérifiez que ce Mac est connecté à Internet, puis réessayez. Il n'est téléchargé qu'une seule fois.",
+  "The voice could not start. Restart book2audio, then try again: everything read so far is kept. If it fails again, choose another voice model.":
+    "La voix n'a pas pu démarrer. Redémarrez book2audio, puis réessayez : tout ce qui a déjà été lu est gardé. Si l'échec revient, choisissez un autre modèle de voix.",
+  "The voice got stuck several times in a row. Restart book2audio, then try again: it goes on where it stopped. If it gets stuck at the same place, choose another voice or model.":
+    "La voix s'est bloquée plusieurs fois de suite. Redémarrez book2audio, puis réessayez : la lecture reprend là où elle s'est arrêtée. Si elle se bloque au même endroit, choisissez une autre voix ou un autre modèle.",
+  "A part of book2audio that writes the audio files (ffmpeg) is missing. Install book2audio again, as the first time, then try again: everything read so far is kept.":
+    "Un composant de book2audio qui écrit les fichiers audio (ffmpeg) est manquant. Réinstallez book2audio comme la première fois, puis réessayez : tout ce qui a déjà été lu est gardé.",
+  "This book file could not be opened: it may be damaged or protected (DRM). Try another copy of the book, ideally an EPUB without DRM.":
+    "Ce fichier de livre n'a pas pu être ouvert : il est peut-être abîmé ou protégé (DRM). Essayez une autre copie du livre, de préférence un EPUB sans DRM.",
+  "The copy of this book that book2audio keeps is missing. Remove the book from the queue, then drop it again.":
+    "La copie de ce livre gardée par book2audio a disparu. Retirez le livre de la file, puis déposez-le à nouveau.",
+  "An unexpected problem stopped this book. Try again: everything read so far is kept. If it fails again, restart book2audio, then try another voice model.":
+    "Un problème inattendu a arrêté ce livre. Réessayez : tout ce qui a déjà été lu est gardé. Si l'échec revient, redémarrez book2audio, puis essayez un autre modèle de voix." });
 const num = s => String(s).replace(".", ",");
 const RULES = [
+  [/^([^:]+) needs uv to install itself \((https:\/\/docs\.astral\.sh\/uv\/)\)\.$/, (m, label, url) => `${MODELS_FR[label] || label} a besoin de uv pour s'installer (${url}).`],
   [/^(.+?), (recommended|too big for this Mac|tight on this Mac|no (\w+) voice)$/, (m, label, tail, lang) => !MODELS_FR[label] ? m :
     MODELS_FR[label] + (tail === "recommended" ? ", recommandé" : tail.startsWith("too") ? ", trop gros pour ce Mac" : tail.startsWith("tight") ? ", juste sur ce Mac" : `, pas de voix en ${LANGS[lang] || lang}`)],
   [/^, (\w+) according to the book$/, (m, lang) => `, ${LANGS[lang] || lang} d'après le livre`],
   [/^(.*), saved in (~?\/.*)$/, (m, who, where) => `${who}, enregistré dans ${where}`],
   [/^(\d+) chapters?, (.+) of audio\.$/, (m, n, d) => `${n} chapitre${n === "1" ? "" : "s"}, ${num(d)} d'audio.`],
   [/^About (.+) to create on this Mac with this model\.$/, (m, d) => `Environ ${num(d)} à créer sur ce Mac avec ce modèle.`],
+  [/^Read with (.+) instead: about (.+)\.$/, (m, label, d) => `Lire avec ${MODELS_FR[label] || label} à la place : environ ${num(d)}.`],
   [/^About (.+) left \(done around (.+)\)$/i, (m, d, t) => `Encore environ ${d} (fin vers ${t})`],
   [/^Getting the voice model ready, about (.+)\.\.\.$/, (m, d) => `Préparation du modèle de voix, environ ${d}...`],
   [/^About (.+) for the book \(done around (.+)\)\.$/, (m, d, t) => `Environ ${d} pour le livre (fin vers ${t}).`],
@@ -3543,8 +4084,13 @@ const RULES = [
   [/^(\d+) of (\d+) chapters done$/, (m, a, b) => `${a} chapitres terminés sur ${b}`],
   [/^(\d+)% of this (chapter|passage)$/, (m, p, w) => `${p} % de ce ${w === "chapter" ? "chapitre" : "passage"}`],
   [/^(\d+) books? waiting$/, (m, n) => `${n} livre${n === "1" ? "" : "s"} en attente`],
+  [/^(\d+) books? waiting, about (.+) of reading$/, (m, n, d) => `${n} livre${n === "1" ? "" : "s"} en attente, environ ${d} de lecture`],
+  [/^Whole queue: about (.+) left \(done (tomorrow )?around (.+)\)$/, (m, d, t, c) => `Toute la file : encore environ ${d} (fin ${t ? "demain " : ""}vers ${c})`],
+  [/^Whole queue: about (.+) left \(done in (\d+) days\)$/, (m, d, n) => `Toute la file : encore environ ${d} (fin dans ${n} jours)`],
   [/^Book (\d+) of (\d+)$/, (m, a, b) => `Livre ${a} sur ${b}`],
   [/^Failed: (.*)$/s, (m, why) => `Échec : ${french(why)}`],
+  [/^Another voice was used before: (\d+) chapters? moved to the Trash, the book is read again from the start\.$/,
+    (m, n) => `Une autre voix avait été utilisée : ${n} chapitre${n === "1" ? " mis" : "s mis"} à la corbeille, le livre est relu depuis le début.`],
   [/^(\d+) passages? the voice could not read (?:was|were) left out\.$/, (m, n) => n === "1" ? "Un passage que la voix n'a pas su lire a été omis." : `${n} passages que la voix n'a pas su lire ont été omis.`],
   [/^Not enough free space on the disk: this book needs about ([\d.]+) (GB|MB), and ([\d.]+) (GB|MB) are free\. Free up some space, then start again\.$/,
     (m, a, u, b, v) => `Pas assez de place sur le disque : ce livre a besoin d'environ ${num(a)} ${u === "GB" ? "Go" : "Mo"}, et ${num(b)} ${v === "GB" ? "Go" : "Mo"} sont libres. Libérez de la place, puis relancez.`],
@@ -3578,6 +4124,7 @@ const RULES = [
   [/^([\d.]+)x real time: (\d+) s of audio in (\d+) s$/, (m, x, a, c) => `${num(x)}x le temps réel : ${a} s d'audio en ${c} s`],
   [/^on (.+), (\d+) GB$/, (m, chip, gb) => `sur ${chip}, ${gb} Go`],
   [/^This recording lasts (\d+) seconds\. 10 to 20 seconds of speech work best\.$/, (m, n) => `Cet enregistrement dure ${n} secondes. 10 à 20 secondes de parole donnent le meilleur résultat.`],
+  [/^Series: (.+?)(?:, volume ([\d.]+))?$/s, (m, s, v) => `Série : ${s}` + (v ? `, tome ${num(v)}` : "")],
   [/^([A-Za-z ]+(?:, [A-Za-z ]+)+)$/, (m, list) => { const parts = list.split(", "); return parts.every(p => NOTES[p]) ? parts.map(p => NOTES[p]).join(", ") : m; }],
 ];
 function french(s, label) {                          // label: the text is a button's spoken label, not text on the page
@@ -3586,7 +4133,7 @@ function french(s, label) {                          // label: the text is a but
   if (out === null) for (const [re, fn, only] of RULES) { if (only && !label) continue; const m = core.match(re); if (m) { out = fn(...m); break; } }
   return out === null || out === core ? s : s.replace(core, () => out);
 }
-const KEEP = "#log, #title, #chapters .t, .q .t, #tabs, #cscript, script, style";      // the book's own words stay as they are
+const KEEP = "#log, #title, #chapters .t, .q .t, #ltitle, #lchap option, #tabs, #cscript, script, style";      // the book's own words stay as they are
 const ATTRS = ["title", "aria-label", "placeholder"];
 const labels = node => ATTRS.forEach(a => { const v = node.getAttribute(a); if (v) { const t = french(v, true); if (t !== v) node.setAttribute(a, t); } });
 function translate(node) {
@@ -3609,6 +4156,12 @@ const api = (path, opts) => fetch(path, opts).then(async r => { const j = await 
 const post = (path, data) => api(path, { method:"POST", body:JSON.stringify(data || {}) });
 const fail = e => { $("err").textContent = e.message || e; };
 const dur = h => h < 1 ? `${Math.max(1, Math.round(h * 60))} min` : `${h >= 10 ? Math.round(h) : h.toFixed(1)} h`;
+const NIGHT_HOURS = 10;                                // longer than this, a book does not finish overnight
+function quickerModel(hours) {                        // the best model, in the server's order, that reads the book in one night
+  const c = book.catalog, cur = $("model").value;
+  return ((c.order || {})[$("lang").value] || []).map(m => $("model").querySelector(`option[value="${m}"]`))
+    .find(o => o && !o.disabled && o.value !== cur && speeds[o.value] && hours / speeds[o.value] <= NIGHT_HOURS) || null;
+}
 function toast(text) { $("toast").textContent = text; $("toast").classList.add("on"); clearTimeout(toastTimer); toastTimer = setTimeout(() => $("toast").classList.remove("on"), 2600); }
 
 const ICON = { play:'<svg viewBox="0 0 12 12" width="11" height="11" aria-hidden="true"><path d="M3 1.5v9l7.5-4.5z" fill="currentColor"/></svg>',
@@ -3660,7 +4213,7 @@ function paintVoices() {                              // only classes and labels
     : "Press play to hear a voice. Its sample is created the first time, then kept on this Mac.";
   $("vall").classList.toggle("hide", working || missing.length < 2);
   $("vall").textContent = `Create ${missing.length === list.length ? "all" : "the missing"} ${missing.length} samples` + (speed ? `, about ${Math.max(1, Math.round(secs / 60))} min` : "");
-  showPlan(); if (cloning() && !list.length) showOptions(true);
+  showPlan(); markDone(); if (cloning() && !list.length) showOptions(true);
 }
 function startSample(v) { playing = v.stem; vplayer.src = "/voice?s=" + encodeURIComponent(v.stem); return vplayer.play(); }
 vplayer.addEventListener("error", () => { playing = ""; poll(); toast("This sample could not be fetched. Press play again to create it on this Mac."); });
@@ -3730,12 +4283,46 @@ function countSelected() {
   $("summary").innerHTML = "";
   const b = document.createElement("b"); b.textContent = `${boxes.length} chapter${boxes.length === 1 ? "" : "s"}, ${dur(hours)} of audio.`;
   $("summary").append(b, boxes.length ? (speed ? ` About ${dur(hours / speed)} to create on this Mac with this model.` : " Its speed on this Mac is not known yet: run a comparison to measure it.") : " Tick at least one chapter.");
+  if (boxes.length && speed && hours / speed > NIGHT_HOURS) nightTooShort(hours);
   $("add").disabled = !boxes.length;
   return boxes.map(b => +b.value);
+}
+function nightTooShort(hours) {                       // offer a faster model; never switch by itself: the chosen one reads better
+  $("summary").append(" That is more than a night.");
+  const o = !book.chapters.some(c => c.done) && quickerModel(hours);     // chapters already made: one book, one voice
+  if (!o) return $("summary").append(" It carries on over the next nights: stop it in the morning and start it again in the evening, it resumes where it was.");
+  const btn = Object.assign(document.createElement("button"), { type:"button", className:"quiet",
+    textContent:`Read with ${o.dataset.label} instead: about ${dur(hours / speeds[o.value])}.` });
+  btn.onclick = () => { $("model").value = o.value; fillVoices(); countSelected(); showPlan(); };
+  $("summary").append(" ", btn);
+}
+// A chapter made with another voice, model or language is not done for the one chosen: the book is read again with it.
+// The server tells whether the choice a chapter was made with keeps it (`same`): the page only checks that it is the one chosen.
+const sameReading = m => !m || (m.same && m.model === $("model").value && m.voice === $("voice").value && m.lang === $("lang").value);
+function markDone() {
+  const rows = [...$("chapters").children];
+  if (!book || rows.length !== book.chapters.length) return;        // the rows of the book shown are not drawn yet
+  let other = false, changed = false;
+  rows.forEach((row, k) => { const c = book.chapters[k], was = row.dataset.state;
+    const state = c.done ? (sameReading(c.made) ? "done" : "other") : c.skip ? "skip" : "";
+    other = other || state === "other";
+    if (state === was) return;
+    row.dataset.state = state; changed = true;
+    row.classList.toggle("done", state === "done"); row.classList.toggle("skip", state === "skip");
+    const box = row.querySelector("input");                         // only a change ticks or unticks: a choice made by hand stays
+    if (state === "done") box.checked = false; else if (state === "other" && was === "done" && !c.skip) box.checked = true;
+    let tag = row.querySelector(".tagk");
+    if (!state) { if (tag) tag.remove(); return; }
+    tag = tag || row.querySelector(".t").appendChild(Object.assign(document.createElement("span"), { className:"tagk" }));
+    tag.textContent = { done:"done", other:"other voice", skip:"front matter" }[state]; });
+  $("again").classList.toggle("hide", !other);
+  if (changed) countSelected();
 }
 function showBook(b) {
   book = b; $("err").textContent = "";
   $("title").textContent = b.title; $("meta").textContent = [b.author, b.out].filter(Boolean).join(", saved in ");
+  const s = b.series ? `Series: ${b.series}` + (b.volume ? `, volume ${b.volume}` : "") : "";
+  $("series").textContent = s; $("series").classList.toggle("hide", !s);
   $("lang").innerHTML = "";
   const short = b.language.slice(0, 2);
   Object.entries(b.catalog.languages).forEach(([code, name]) => { const o = document.createElement("option"); o.value = code; o.textContent = name; $("lang").append(o); });
@@ -3744,7 +4331,7 @@ function showBook(b) {
   $("bookcover").classList.toggle("hide", !b.cover); $("bookph").classList.toggle("hide", !!b.cover); if (b.cover) $("bookcover").src = "/cover?t=" + Date.now();
   $("chapters").innerHTML = "";
   b.chapters.forEach(c => {
-    const row = document.createElement("label"); row.className = "ch" + (c.done ? " done" : c.skip ? " skip" : "");
+    const row = document.createElement("label"); row.className = "ch" + (c.done ? " done" : c.skip ? " skip" : ""); row.dataset.state = c.done ? "done" : c.skip ? "skip" : "";
     row.innerHTML = `<input type="checkbox" value="${c.n}" ${c.done || c.skip ? "" : "checked"}><span class="n">${c.n}</span><span class="t"></span><span class="m">${c.minutes} min</span>`;
     row.querySelector(".t").textContent = c.title;
     if (c.done || c.skip) { const k = document.createElement("span"); k.className = "tagk"; k.textContent = c.done ? "done" : "front matter"; row.querySelector(".t").append(k); }
@@ -3754,7 +4341,7 @@ function showBook(b) {
   $("icloud").classList.toggle("hide", !b.catalog.icloud);          // offered only where iCloud Drive is on; the last choice is kept
   let last = null; try { last = localStorage.getItem("book2audio.iphone"); } catch (e) {}
   $("iphone").checked = last !== "no";
-  layout(); countSelected(); $("book").scrollIntoView({ behavior:"smooth", block:"start" });
+  markDone(); layout(); countSelected(); $("book").scrollIntoView({ behavior:"smooth", block:"start" });
 }
 // ---- Several books at once: one tab each. Each one is set up, then queued with its own click.
 let drafts = [], current = "", draftKey = 0;           // {key, name, id, b: what the server read, state: the choices made}
@@ -3844,10 +4431,10 @@ function showQueue(s) {
   s.queue.forEach(q => {
     const row = document.createElement("div"); row.className = "q " + q.status;
     const k = order.indexOf(q), canMove = k >= 0 && order.length > 1;
-    row.innerHTML = `${canMove ? '<span class="grip" aria-hidden="true">⋮⋮</span>' : '<span class="dot"></span>'}<span class="t"></span><span class="links"><a class="open">Open folder</a>${q.status === "running" ? "" : `<a class="rm">Remove</a>`}</span>
+    row.innerHTML = `${canMove ? '<span class="grip" aria-hidden="true">⋮⋮</span>' : '<span class="dot"></span>'}<span class="t"></span><span class="links">${q.listen ? '<a class="play" href="#">Play the audiobook</a>' : ""}<a class="open">Open folder</a>${q.status === "running" ? "" : `<a class="rm">Remove</a>`}</span>
       <span class="meta"><span class="what"></span><span class="mini"><i style="width:${q.chapters ? 100 * q.done / q.chapters : 0}%"></i></span><span>${q.done} of ${q.chapters} chapters</span></span>`;
     row.querySelector(".t").textContent = q.title;
-    const what = row.querySelector(".what"); what.textContent = q.status === "error" && q.note ? "Failed: " + q.note : STATUS[q.status]; if (q.status === "error") what.className = "note";
+    const what = row.querySelector(".what"); what.textContent = q.status === "error" && q.note ? "Failed: " + q.note : STATUS[q.status]; if (q.status === "error") { what.className = "note"; what.title = q.detail || ""; }
     if (q.status === "done" && q.note) q.note.split("\n").forEach(t => { const n = document.createElement("span"); n.className = "hint warn"; n.textContent = t; row.append(n); });
     if (q.status === "done") { const h = document.createElement("span"); h.className = "hint";
       h.textContent = q.iphone && !(q.note || "").includes("Not copied to iCloud Drive") ? "Copied to iCloud Drive. On your iPhone: Files, iCloud Drive, Audiobooks, then open the .m4b file in an audiobook player."
@@ -3870,19 +4457,29 @@ function showQueue(s) {
         const id = dragId, r = row.getBoundingClientRect(), after = e.clientY > r.top + r.height / 2; dragId = ""; moveTo(id, q.id, after); };
     }
     row.querySelector(".open").onclick = () => post("/folder", { id:q.id }).catch(fail);
+    const play = row.querySelector(".play");
+    if (play) { play.setAttribute("aria-label", `Play ${q.title}`); play.onclick = e => { e.preventDefault(); openListen(q.id); }; }
     const a = row.querySelector(".rm"); if (a) a.onclick = () => post("/queue/remove", { id:q.id }).then(poll).catch(fail);
     $("qlist").append(row);
   });
+  if (listenId && !s.queue.some(q => q.id === listenId && q.listen)) closeListen();     // removed, or being read again
   const todo = s.queue.filter(q => q.status === "waiting" || q.status === "error").length;
   const started = s.queue.some(q => q.done > 0 && q.status !== "done");
   $("qstart").textContent = started ? "Resume reading" : "Start reading";
   $("qstart").classList.toggle("hide", s.running || !todo);
-  $("qnote").textContent = s.running ? "" : todo ? `${todo} book${todo > 1 ? "s" : ""} waiting` : hasQueue ? "Everything in the queue has been read." : "";
+  const ql = s.queue_left, note = s.running ? (ql != null ? `Whole queue: about ${hm(ql)} left (done ${until(ql)})` : "")
+    : todo ? `${todo} book${todo > 1 ? "s" : ""} waiting` + (ql != null ? `, about ${hm(ql)} of reading` : "")
+    : hasQueue ? "Everything in the queue has been read." : "";
+  if ($("qnote").dataset.en !== note) { $("qnote").dataset.en = note; $("qnote").textContent = note; }   // not translated again every second
   layout();
 }
 // Same wording as the server's fmt_duration, so one French rule covers both.
 const hm = secs => { const m = Math.max(1, Math.round(secs / 60)); return m < 60 ? `${m} min` : `${Math.floor(m / 60)} h ${String(m % 60).padStart(2, "0")} min`; };
 const clock = secs => { const d = new Date(Date.now() + 1000 * secs); return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`; };
+// A queue easily runs past midnight: "around 03:10" alone would not say which night.
+const until = secs => { const end = new Date(Date.now() + 1000 * secs), day = d => new Date(d.getFullYear(), d.getMonth(), d.getDate());
+  const days = Math.round((day(end) - day(new Date())) / 86400000);
+  return days === 0 ? `around ${clock(secs)}` : days === 1 ? `tomorrow around ${clock(secs)}` : `in ${days} days`; };
 function loadingText(s) {                             // two sentences, each translated on its own
   // counted down in steps of 10 s, so the panel, read aloud as it changes, does not speak every second
   const load = s.load_left, model = s.model_ready ? "Starting the reading..."
@@ -3944,16 +4541,17 @@ function showCompare(s) {
 }
 function poll() {
   clearTimeout(timer);
-  api("/status").then(s => {
+  api(`/status?lang=${FR ? "fr" : "en"}`).then(s => {
     if ((restarting || offline) && s.boot !== boot) { location.reload(); return; }     // it is back: start from a clean page
     if (restarting) { timer = setTimeout(poll, 700); return; }             // the old one is still closing
-    boot = s.boot; speeds = s.speeds || {}; if (book) countSelected();
+    boot = s.boot;
+    // the summary is drawn again only when a speed changed: drawn every second, its button would lose a click and the focus
+    const ns = s.speeds || {}; if (JSON.stringify(ns) !== JSON.stringify(speeds)) { speeds = ns; if (book) countSelected(); }
     if (s.machine && s.machine.memory_gb) $("mac").textContent = `on ${s.machine.chip}, ${s.machine.memory_gb} GB`;
     showQueue(s); showNow(s); showCompare(s); showVoices(s);
     $("preview").disabled = $("compare").disabled = s.running;
     if (s.preview && s.preview_at !== lastPreview && s.sample_id === current) { lastPreview = s.preview_at; $("player").src = "/audio?f=" + encodeURIComponent(s.preview) + "&t=" + s.preview_at; $("player").classList.remove("hide"); $("player").play().catch(() => {}); }
-    if (book && s.book_done) s.book_done.forEach(n => { const row = $("chapters").children[n - 1]; if (row && !row.classList.contains("done")) { row.classList.add("done"); row.classList.remove("skip");
-      const k = row.querySelector(".tagk") || row.querySelector(".t").appendChild(Object.assign(document.createElement("span"), { className:"tagk" })); k.textContent = "done"; } });
+    if (book && s.book_done) { s.book_done.forEach(n => { const c = book.chapters[n - 1]; if (c) { c.done = true; c.made = (s.book_made || {})[n] || c.made; } }); markDone(); }
     if (wasRunning && !s.running && !s.error && s.kind && s.kind.startsWith("Book") && s.queue.every(q => q.status !== "waiting")) toast("The queue is finished.");
     wasRunning = s.running;
     if (s.running) timer = setTimeout(poll, 1000);
@@ -3976,6 +4574,48 @@ const setAll = fn => { document.querySelectorAll("#chapters .ch").forEach(r => r
 $("all").onclick = () => setAll(r => !r.classList.contains("skip")); $("none").onclick = () => setAll(() => false);
 $("todo").onclick = () => setAll(r => !r.classList.contains("done") && !r.classList.contains("skip"));
 $("closebook").onclick = closeBook;
+
+// The player of a finished book. It sits outside the queue list, which is drawn again on every poll.
+// An .m4b plays whole and its chapters are times in it; without one, each chapter file plays in turn.
+const lplayer = $("lplayer");
+let listenId = "", listenM4b = false, listenSeek = 0, listenSaved = 0;
+const listenKey = () => "book2audio.listen." + listenId;
+function closeListen() { listenId = ""; lplayer.pause(); lplayer.removeAttribute("src"); lplayer.load(); $("listen").classList.add("hide"); }
+function listenTo(file) { lplayer.dataset.f = file; lplayer.src = `/audio?id=${encodeURIComponent(listenId)}&f=${encodeURIComponent(file)}`; if (!listenM4b) $("lchap").value = file; }
+function openListen(id) {
+  api("/listen?id=" + encodeURIComponent(id)).then(r => {
+    listenId = id; listenM4b = !!r.file;
+    $("ltitle").textContent = r.title; $("lchap").innerHTML = "";
+    r.chapters.forEach(c => { const o = document.createElement("option"); o.value = listenM4b ? c.start : c.file; o.textContent = c.title; $("lchap").append(o); });
+    $("lchapwrap").classList.toggle("hide", r.chapters.length < 2);
+    let at = null; try { at = JSON.parse(localStorage.getItem(listenKey())); } catch (e) {}     // where it was left last time
+    const file = listenM4b ? r.file : at && r.chapters.some(c => c.file === at.f) ? at.f : r.chapters[0].file;
+    listenSeek = at && at.f === file ? +at.t || 0 : 0;
+    listenTo(file);
+    $("listen").classList.remove("hide"); $("listen").scrollIntoView({ behavior:"smooth", block:"nearest" });
+  }).catch(e => toast(e.message));
+}
+lplayer.addEventListener("loadedmetadata", () => { if (listenSeek) lplayer.currentTime = listenSeek; listenSeek = 0; lplayer.play().catch(() => {}); });
+lplayer.addEventListener("timeupdate", () => {
+  if (!listenId) return;
+  if (listenM4b) { const now = [...$("lchap").options].filter(o => +o.value <= lplayer.currentTime + 0.5).pop();   // the chapter being heard
+    if (now && $("lchap").value !== now.value) $("lchap").value = now.value; }
+  if (Date.now() - listenSaved < 5000) return;
+  listenSaved = Date.now();
+  try { localStorage.setItem(listenKey(), JSON.stringify({ f:lplayer.dataset.f, t:lplayer.currentTime })); } catch (e) {}
+});
+lplayer.addEventListener("ended", () => {
+  const next = !listenM4b && $("lchap").selectedOptions[0] && $("lchap").selectedOptions[0].nextElementSibling;
+  if (next) { listenSeek = 0; listenTo(next.value); return; }
+  try { localStorage.removeItem(listenKey()); } catch (e) {}     // heard to the end: next time starts at the beginning
+});
+lplayer.addEventListener("error", () => { if (!listenId) return; closeListen(); toast("This audiobook could not be played here. Open its folder to find the .m4b file."); });
+$("lchap").onchange = () => { if (listenM4b) { lplayer.currentTime = +$("lchap").value; lplayer.play().catch(() => {}); } else { listenSeek = 0; listenTo($("lchap").value); } };
+$("lclose").onclick = e => { e.preventDefault(); closeListen(); };
+// one sound at a time: the book, a voice sample, the preview or a comparison
+lplayer.addEventListener("play", () => { vplayer.pause(); document.querySelectorAll("audio").forEach(a => { if (a !== lplayer) a.pause(); }); });
+document.addEventListener("play", e => { if (e.target !== lplayer) lplayer.pause(); }, true);
+vplayer.addEventListener("play", () => lplayer.pause());
 addEventListener("pagehide", () => { const ids = drafts.map(d => d.id).filter(Boolean);    // a reload starts with no tab: free them
   if (ids.length) navigator.sendBeacon("/discard", new Blob([JSON.stringify({ ids })], { type:"application/json" })); });
 $("vall").onclick = () => makeSamples(voiceList().filter(v => !samples.has(v.stem)).map(v => v.id));
@@ -4060,10 +4700,48 @@ def notify(message: str) -> None:
             (NOTIFIER.parent / "notification.txt").write_text(f"book2audio\n{' '.join(message.split())}\n", encoding="utf-8")
             if subprocess.run(["open", "-g", str(NOTIFIER)], capture_output=True, timeout=5).returncode == 0:
                 return
-        subprocess.run(["osascript", "-e", f'display notification {json.dumps(message)} with title "book2audio"'],
-                       capture_output=True, timeout=5)
+        # The text is passed as an argument, never written into the script: AppleScript reads no \u escape, and a
+        # French notice is never ASCII (« é »). A zero-width space keeps a text starting with "-" from being an option.
+        text = " ".join(message.split())
+        subprocess.run(["osascript", "-e", "on run argv", "-e", 'display notification (item 1 of argv) with title "book2audio"',
+                        "-e", "end run", ("\u200b" if text.startswith("-") else "") + text], capture_output=True, timeout=5)
     except Exception:
         pass
+
+
+# The notifications speak the language of the page, or of the Mac when no page has been opened
+NOTICES = {
+    "en": {"done": "{title} is ready to listen to.", "error": "{title} could not be finished."},
+    "fr": {"done": "Le livre audio « {title} » est prêt.", "error": "Le livre « {title} » n'a pas pu être terminé."}}
+
+
+def notice_text(kind: str, lang: str, title: str = "", done: int = 0, failed: int = 0) -> str:
+    """A notification: one book done or failed ("done", "error"), or the end of the queue ("queue")."""
+    fr = lang == "fr"
+    if kind != "queue":
+        return NOTICES["fr" if fr else "en"][kind].format(title=title)
+    if fr:
+        ready = "aucun livre prêt" if not done else "1 livre prêt" if done == 1 else f"{done} livres prêts"
+        lost = "" if not failed else ", 1 n'a pas pu être terminé" if failed == 1 else f", {failed} n'ont pas pu être terminés"
+        return f"La file d'attente est terminée : {ready}{lost}."
+    ready = "no book ready" if not done else "1 book ready" if done == 1 else f"{done} books ready"
+    lost = f", {failed} could not be finished" if failed else ""
+    return f"The queue is finished: {ready}{lost}."
+
+
+@functools.lru_cache(maxsize=None)
+def system_language() -> str:
+    """"fr" or "en": the Mac's first preferred language. Read once: a change is seen at the next launch."""
+    try:
+        if sys.platform == "darwin":
+            out = subprocess.run(["defaults", "read", "-g", "AppleLanguages"], capture_output=True, text=True, timeout=3).stdout
+            found = re.search(r"[a-z]{2}", out)
+            code = found.group(0) if found else ""
+        else:
+            code = os.environ.get("LANG", "")[:2]
+    except Exception:                                # no defaults command, a timeout: English
+        code = ""
+    return "fr" if code == "fr" else "en"
 
 
 class WebReport(Report):
@@ -4078,6 +4756,8 @@ class WebReport(Report):
         self.sample_id = ""                   # the tab whose book the preview and the comparison were made from
         self.percent = 0
         self.left = ""
+        self.left_s: float | None = None   # the same, in seconds: for the time of the whole queue
+        self.pace: float | None = None     # characters read per second in this run, for a model with no known speed
         self.load_s: float | None = None   # how long the voice model took to load last time
         self.load_t0 = 0.0                 # when it started loading; 0 when nothing is loading
         self.book_s: float | None = None   # time to read the book once the model is ready
@@ -4108,8 +4788,16 @@ class WebReport(Report):
         return {"load_left": None if self.load_s is None else max(0.0, self.load_s - (time.time() - self.load_t0)),
                 "book_left": self.book_s, "model_ready": self.model_ready}
 
+    def current_seconds_left(self) -> float | None:
+        """Seconds until the book being read is done, the model load included while it loads."""
+        if self.load_t0 and not self.total:
+            wait = self.waiting_for_model()
+            return None if wait["book_left"] is None else (wait["load_left"] or 0) + wait["book_left"]
+        return self.left_s                   # kept between two chapters, when nothing is reported for a moment
+
     def plan(self, chapters: list[dict]) -> None:
         self.load_t0 = 0.0
+        self.left_s = self.pace = None
         self.segments = [{"n": c["n"], "title": c["title"], "w": max(c["chars"], 1), "p": 100 if c["done"] else 0} for c in chapters]
         self.now, self.i, self.total = 0, 0, 0
 
@@ -4146,7 +4834,9 @@ class WebReport(Report):
             if seg["n"] == self.now:
                 seg["p"] = min(99, int(100 * i / n))     # 100 only once the file is written
         if tracker:
-            self.percent, self.left = tracker.percent, tracker.left_text()
+            self.percent, self.left, self.left_s = tracker.percent, tracker.left_text(), tracker.seconds_left()
+            if tracker.t0 and tracker.read >= 400:
+                self.pace = tracker.read / max(time.time() - tracker.t0, 1.0)
         if self.stop:
             raise Stopped()
 
@@ -4155,7 +4845,7 @@ def serve_ui(args, port: int = 8765, open_browser: bool = True) -> int:
     global REPORT
     state = REPORT = WebReport()
     jobs: queue.Queue = queue.Queue()
-    session: dict = {"book": None, "out": None, "epub": None, "id": "", "restart": ""}    # the book shown in the page
+    session: dict = {"book": None, "out": None, "epub": None, "id": "", "restart": "", "ui_lang": ""}    # the book shown in the page
     drafts: dict[str, dict] = {}                     # every book dropped and not yet queued: one tab each in the page
     uploads = Path(tempfile.mkdtemp(prefix="book2audio-"))
     boot = str(int(time.time() * 1000))              # lets the page tell a fresh start from the old one
@@ -4182,14 +4872,132 @@ def serve_ui(args, port: int = 8765, open_browser: bool = True) -> int:
         tmp.write_text(json.dumps(items, indent=1))
         tmp.replace(QUEUE_FILE)
 
-    def files_done(out: Path, chapters: list[int], book: Book | None = None) -> list[int]:
+    def files_done(out: Path, chapters: list[int], book: Book | None = None, key: dict | None = None) -> list[int]:
         if book is not None:                         # number and title: a book cut differently is not mistaken for done
             return [n for n in chapters if chapter_target(out, n, book.chapters[n - 1], "m4a").exists()]
-        return [n for n in chapters if out.exists() and next(iter(out.glob(f"{n:02d} - *.m4a")), None)]
+        made = load_made_with(out) if key else {}    # key: the queued reading; another voice's chapters will be read again
+        return [n for n in chapters if out.exists() and (p := next(iter(out.glob(f"{n:02d} - *.m4a")), None))
+                and (made.get(p.name) is None or same_reading(made[p.name], key))]
+
+    def audiobook_of(item: dict) -> Path | None:
+        """The .m4b a queued book was given: the very name assemble() writes, never a guess among the files."""
+        out = Path(item["out"])
+        for name in (m4b_name(item["title"], out), f"{safe_name(item['title'])}.m4b"):   # the second: books made before
+            if (out / name).is_file():
+                return out / name
+        return None
+
+    def chapter_files(out: Path) -> list[str]:
+        """The chapter files of a book with no .m4b (WAV or MP3, or no ffmpeg), in reading order: 9, 10, ... 100."""
+        try:
+            return sorted((f.name for f in out.iterdir() if re.fullmatch(r"\d{2,} - .+\.(m4a|mp3|wav)", f.name)),
+                          key=lambda name: int(name.split(" ", 1)[0]))
+        except OSError:
+            return []
+
+    def can_listen(item: dict) -> bool:
+        """A finished or failed book, which no book waiting or being read in the same folder may rewrite or move to
+        the Trash (the same book added again, with another voice). Called with the lock held."""
+        return item["status"] in ("done", "error") and not any(
+            q["out"] == item["out"] and q["status"] in ("waiting", "running") for q in items)
+
+    def audio_file(query: str) -> Path | None:
+        """The audio file the page asks for, from a queued book's folder (by its id) or the book being set up.
+        Only a plain audio file name, inside that folder: never a path, a hidden file (.tmp- files, the queue),
+        nor the audio of a book waiting or being read, which may be rewritten."""
+        asked = parse_qs(query)
+        name = Path(asked.get("f", [""])[0]).name
+        if "id" in asked:                            # before the book being set up: the id names the folder
+            with lock:
+                item = next((q for q in items if q["id"] == asked["id"][0]), None)
+                ended = bool(item) and can_listen(item)
+            if not ended or name.startswith(".") or Path(name).suffix.lower() not in AUDIO_TYPES:
+                return None
+            folder = Path(item["out"])
+        elif session["out"]:
+            folder = session["out"]
+        else:
+            return None
+        path = folder / name
+        if not name or not path.is_file() or path.resolve().parent != folder.resolve():    # a link that leads out
+            return None
+        return path
+
+    def made_by(out: Path, book: Book, chapters: list[int]) -> dict[int, dict]:
+        """For the page: the model, voice and language each finished chapter was made with, when it is known,
+        as the page would send them. `same`: a book queued with that choice would keep the chapter. It is decided
+        here, as run_book decides it (the speed, the language code, a recording made again count too), so the page
+        never says "done" for a chapter the reading will move to the Trash."""
+        made = load_made_with(out)
+        found = {}
+        for n in chapters:
+            m = made.get(chapter_target(out, n, book.chapters[n - 1], "m4a").name)
+            if not m:
+                continue
+            choice = {"model": m.get("model"), "voice": m.get("voice"), "lang": reading_lang(str(m.get("lang") or ""))}
+            try:
+                opts = options(choice)
+                choice["same"] = same_reading(m, reading_key(opts, language_for(book, opts)))
+            except Exception:                        # a model or voice this Mac no longer knows: not the same
+                choice["same"] = False
+            found[n] = choice
+        return found
 
     def options(job: dict):
         return argparse.Namespace(**{**vars(args), "model": job.get("model") or args.model, "lang": job.get("lang") or args.lang,
                                      "voice": job.get("voice") or args.voice, "iphone": bool(job.get("iphone"))})
+
+    def sizes_of(book: Book, chapters: list[int]) -> list[int] | None:
+        """The length of each queued chapter, kept with the book: the time of the whole queue needs it before it is opened."""
+        return [book.chapters[n - 1].chars for n in chapters] if all(1 <= n <= len(book.chapters) for n in chapters) else None
+
+    def has_sizes(q: dict) -> bool:
+        return isinstance(q.get("sizes"), list) and len(q["sizes"]) == len(q["chapters"])
+
+    def measure_old_items() -> None:
+        """Books queued by an older version have no sizes: measured once, in the background."""
+        with lock:
+            todo = [(q, list(q["chapters"])) for q in items if q["status"] != "done" and not has_sizes(q)]
+        for q, chapters in todo:
+            try:
+                sizes = sizes_of(open_book(Path(q["epub"]), args.min_chars), chapters)
+                with lock:
+                    if sizes and any(x is q for x in items) and q["chapters"] == chapters and not has_sizes(q):
+                        q["sizes"] = sizes
+                        save_queue()
+            except (Exception, SystemExit):          # a book that cannot be opened now: it just has no estimate
+                pass
+
+    def queue_left(on_disk: dict[str, list[int]]) -> float | None:
+        """Seconds until the whole queue is read, for the page: None when there is nothing to add or a part is unknown."""
+        models: dict[str, str] = {}
+
+        def model_of(q: dict) -> str:                # as options() and run_book choose it
+            lang = (q.get("lang") or args.lang or "en").lower()
+            if not (q.get("model") or args.model) and lang not in models:
+                models[lang] = default_model(lang)
+            return q.get("model") or args.model or models[lang]
+
+        def book(q: dict) -> dict:
+            left = [c for n, c in zip(q["chapters"], q["sizes"]) if n not in on_disk.get(q["id"], ())] if has_sizes(q) else None
+            return {"model": model_of(q), "chars": None if left is None else sum(left)}
+        with lock:
+            queued = [dict(q) for q in items]        # copied: the models are found outside the lock
+        running = next((q for q in queued if q["status"] == "running"), None)
+        reading = state.running and state.kind.startswith("Book") and running is not None
+        if state.running and not reading:
+            return None                              # a preview, a comparison: the queue is not being read
+        after = [book(q) for q in queued if q["status"] == "waiting" or not reading and q["status"] == "error"]
+        if not after:
+            return None                              # the book being read is the last: its own time is already shown
+        speeds = load_speeds()
+        if reading:
+            now_model = model_of(running)
+            if not speeds.get(now_model) and state.pace:
+                speeds[now_model] = state.pace / CHARS_PER_SECOND     # this run's pace, for the books after with this model
+            return queue_seconds_left(state.current_seconds_left(), after, speeds, load_times(), loaded=now_model)
+        loaded = next(iter(list(_synth_cache)), ("",))[0]
+        return queue_seconds_left(0.0, after, speeds, load_times(), loaded=loaded)
 
     def language_for(book: Book, opts) -> str:
         if "kokoro" in (opts.model or "") and (opts.voice or "").startswith("b"):
@@ -4198,10 +5006,13 @@ def serve_ui(args, port: int = 8765, open_browser: bool = True) -> int:
 
     def catalog() -> dict:
         """For the page: which models speak which language on this Mac, and the one to pick for each."""
+        picks = {code: recommend(code) for code in LANGUAGES}
         return {"languages": LANGUAGES,
                 "speaks": {m: v["langs"].split() for m, v in MODELS.items()},
                 "fits": {m: model_fit(m) for m in MODELS},
-                "recommended": {code: recommend(code)["recommended"] for code in LANGUAGES},
+                "recommended": {code: r["recommended"] for code, r in picks.items()},
+                # best first: the page offers the first model fast enough for one night
+                "order": {code: r["order"] for code, r in picks.items()},
                 "icloud": ICLOUD.exists(),             # no iCloud Drive on this Mac: the page does not offer the copy
                 "voices": {m: {code: [{"id": v, "name": name, "note": note, "stem": voice_stem(m, code, v)} for v, name, note in rows]
                                for code, rows in by_lang.items()} for m, by_lang in VOICE_CATALOG.items()}}
@@ -4227,32 +5038,44 @@ def serve_ui(args, port: int = 8765, open_browser: bool = True) -> int:
             self.end_headers()
             self.wfile.write(data)
 
-        def send_audio(self, path: Path):
-            data = path.read_bytes()
-            start, end = 0, len(data) - 1
-            past = re.match(r"bytes=(\d+)-", self.headers.get("Range", ""))
-            if past and int(past.group(1)) >= len(data):     # asks for what is past the end of the file
-                self.send_response(416)
-                self.send_header("Content-Range", f"bytes */{len(data)}")
-                self.send_header("Content-Length", "0")
-                self.end_headers()
-                return
-            rng = re.match(r"bytes=(\d*)-(\d*)", self.headers.get("Range", ""))
+        def send_audio(self, path: Path, head: bool = False):
+            """Streamed from the file, in the range asked: a whole audiobook is hundreds of MB, and a player
+            seeking in it asks for many ranges. Several ranges at once, or a range not understood: the whole file."""
+            size = path.stat().st_size
+            start, end = 0, size - 1
+            rng = re.fullmatch(r"bytes=(\d*)-(\d*)", (self.headers.get("Range") or "").strip())
             if rng and (rng.group(1) or rng.group(2)):       # Safari only plays audio served in ranges
-                if rng.group(1):
-                    start = int(rng.group(1))
-                    end = min(int(rng.group(2)), end) if rng.group(2) else end
+                first, last = rng.groups()
+                if first:
+                    start, end = int(first), min(int(last), size - 1) if last else size - 1
                 else:
-                    start = max(0, len(data) - int(rng.group(2)))
+                    start = max(0, size - int(last))
+                if start >= size or (first and last and int(first) > int(last)):   # past the end, or backwards
+                    self.send_response(416)
+                    self.send_header("Content-Range", f"bytes */{size}")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
                 self.send_response(206)
-                self.send_header("Content-Range", f"bytes {start}-{end}/{len(data)}")
+                self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
             else:
                 self.send_response(200)
-            self.send_header("Content-Type", "audio/mp4" if path.suffix in (".m4a", ".m4b") else "audio/wav")
+            self.send_header("Content-Type", AUDIO_TYPES.get(path.suffix.lower(), "audio/wav"))
             self.send_header("Accept-Ranges", "bytes")
-            self.send_header("Content-Length", str(end - start + 1))
+            self.send_header("Content-Length", str(max(0, end - start + 1)))
+            self.send_header("Cache-Control", "no-store")    # a book read again rewrites its .m4b under the same name
             self.end_headers()
-            self.wfile.write(data[start:end + 1])
+            if head:
+                return
+            try:
+                with path.open("rb") as f:
+                    f.seek(start)
+                    left = end - start + 1
+                    while left > 0 and (chunk := f.read(min(65536, left))):
+                        self.wfile.write(chunk)
+                        left -= len(chunk)
+            except (BrokenPipeError, ConnectionResetError):
+                return                               # the browser dropped this range: it does on every seek
 
         def from_elsewhere(self) -> bool:
             """Only this Mac may use the app: a web page renamed to point at it (DNS rebinding) is refused."""
@@ -4275,14 +5098,22 @@ def serve_ui(args, port: int = 8765, open_browser: bool = True) -> int:
                 self.wfile.write(body)
             elif url.path == "/status":
                 book = session["book"]
+                if (lang := parse_qs(url.query).get("lang", [""])[0]) in ("fr", "en"):
+                    session["ui_lang"] = lang        # the page's language, for the notifications
                 with lock:
+                    # chapters on disk, per book: counted once, for the list and for the time of the whole queue
+                    on_disk = {q["id"]: files_done(Path(q["out"]), q["chapters"], key=q.get("key")) for q in items}
                     view = [{"id": q["id"], "title": q["title"], "status": q["status"], "note": q.get("note", ""),
+                             "detail": q.get("detail", ""),
                              "cover": Path(q["out"]).exists() and any(Path(q["out"]).glob("cover.*")),
                              "iphone": bool(q.get("iphone")) and ICLOUD.exists(),
-                             "chapters": len(q["chapters"]), "done": len(files_done(Path(q["out"]), q["chapters"]))} for q in items]
+                             "chapters": len(q["chapters"]), "done": len(on_disk[q["id"]]),
+                             # a finished or failed book can be heard in the page, from its .m4b or its chapters
+                             "listen": can_listen(q) and bool(audiobook_of(q) or chapter_files(Path(q["out"])))}
+                            for q in items]
                 self.reply({"running": state.running, "lines": state.lines[-12:], "i": state.i, "total": state.total,
                             "error": state.error, "percent": state.percent, "left": state.left, "current": state.current,
-                            **(state.waiting_for_model() if state.running else {}),
+                            "queue_left": queue_left(on_disk), **(state.waiting_for_model() if state.running else {}),
                             "preview": state.preview, "preview_at": state.preview_at, "queue": view,
                             "compare": state.results, "comparing": state.comparing, "sample_id": state.sample_id,
                             "segments": state.segments if state.running else [], "now": state.now,
@@ -4290,7 +5121,8 @@ def serve_ui(args, port: int = 8765, open_browser: bool = True) -> int:
                             "samples": sorted(set(voice_samples()) | set(_published)), "sampling": state.sampling if state.running else "",
                             "sample_errors": state.sample_errors, "my_voices": my_voices(),
                             "boot": boot, "kind": book_kind(), "title": state.title, "book_id": state.book_id if state.kind.startswith("Book") else "",
-                            "book_done": files_done(session["out"], list(range(1, len(book.chapters) + 1)), book) if book else []})
+                            "book_done": (done := files_done(session["out"], list(range(1, len(book.chapters) + 1)), book) if book else []),
+                            "book_made": {str(n): m for n, m in made_by(session["out"], book, done).items()} if book else {}})
             elif url.path == "/cover":                # the cover of the book being set up, or of a queued one
                 wanted = parse_qs(url.query).get("id", [""])[0]
                 data, kind = b"", "image/jpeg"
@@ -4309,12 +5141,24 @@ def serve_ui(args, port: int = 8765, open_browser: bool = True) -> int:
                 self.send_header("Content-Length", str(len(data)))
                 self.end_headers()
                 self.wfile.write(data)
-            elif url.path == "/audio" and session["out"]:
-                name = Path(parse_qs(url.query).get("f", [""])[0]).name
-                path = session["out"] / name
-                if not name or not path.is_file():
+            elif url.path == "/audio":
+                path = audio_file(url.query)
+                if not path:
                     return self.reply({"error": "not found"}, 404)
                 self.send_audio(path)
+            elif url.path == "/listen":               # what the page's player can play of a queued book
+                wanted = parse_qs(url.query).get("id", [""])[0]
+                with lock:
+                    item = next((dict(q) for q in items if q["id"] == wanted), None)
+                    ended = bool(item) and can_listen(item)      # a book waiting or being read may be rewritten
+                m4b = audiobook_of(item) if ended else None
+                if m4b:                              # one file: its chapters are times in it
+                    return self.reply({"title": item["title"], "file": m4b.name, "chapters": m4b_chapters(m4b)})
+                files = chapter_files(Path(item["out"])) if ended else []
+                if not files:
+                    return self.reply({"error": "No audio yet for this book."}, 404)
+                self.reply({"title": item["title"], "file": "",
+                            "chapters": [{"title": Path(f).stem.split(" - ", 1)[1], "file": f} for f in files]})
             elif url.path == "/voice":                # a voice sample made earlier on this Mac
                 stem = parse_qs(url.query).get("s", [""])[0]
                 path = voice_samples().get(stem) or fetch_published(stem)
@@ -4326,6 +5170,18 @@ def serve_ui(args, port: int = 8765, open_browser: bool = True) -> int:
                 self.send_file(base64.b64decode(ICON_180 if "apple" in url.path else ICON_64), "image/png", cache=True)
             else:
                 self.reply({"error": "not found"}, 404)
+
+        def do_HEAD(self):                        # a player may ask for the size of the audio first
+            if self.from_elsewhere():
+                return
+            url = urlparse(self.path)
+            path = audio_file(url.query) if url.path == "/audio" else None
+            if not path:
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            self.send_audio(path, head=True)
 
         def do_POST(self):
             if self.from_elsewhere():
@@ -4342,18 +5198,20 @@ def serve_ui(args, port: int = 8765, open_browser: bool = True) -> int:
                     path.parent.mkdir(parents=True, exist_ok=True)
                     path.write_bytes(body)
                     book = open_book(path, args.min_chars)
-                    drafts[draft_id] = {"book": book, "out": args.out or default_out(book), "epub": path, "id": draft_id}
+                    others = {str(d["out"]): d["book"].key for d in drafts.values()}   # two tabs "Tome 1": two folders
+                    drafts[draft_id] = {"book": book, "out": args.out or default_out(book, others), "epub": path, "id": draft_id}
                     if not self.headers.get("X-Background"):     # several books dropped: the one shown stays the one shown
                         session.update(drafts[draft_id])
                         state.preview, state.results = "", []
                     everything = list(range(1, len(book.chapters) + 1))
                     done = files_done(drafts[draft_id]["out"], everything, book)
                     extra = outside_story(book.chapters)
+                    made = made_by(drafts[draft_id]["out"], book, done)
                     self.reply({"id": draft_id, "title": book.title, "author": book.author, "language": (args.lang or book.language or "en").lower(),
                                 "out": str(drafts[draft_id]["out"]).replace(str(Path.home()), "~"),
-                                "catalog": catalog(), "cover": bool(book.cover),
+                                "catalog": catalog(), "cover": bool(book.cover), "series": book.series, "volume": book.volume,
                                 "chapters": [{"n": n, "title": c.title, "minutes": round(c.chars / 900), "done": n in done,
-                                              "skip": n in extra}
+                                              "made": made.get(n), "skip": n in extra}
                                              for n, c in enumerate(book.chapters, 1)]})
                 elif self.path == "/compare":
                     if state.running:
@@ -4436,7 +5294,12 @@ def serve_ui(args, port: int = 8765, open_browser: bool = True) -> int:
                         return self.reply({"error": "Choose a book first."}, 400)
                     book, out, epub = draft["book"], draft["out"], draft["epub"]
                     chapters = sorted(n for n in job.get("chapters", []) if 1 <= n <= len(book.chapters))
+                    if not args.out:                       # chosen again: the command line may have taken that folder meanwhile
+                        out = draft["out"] = default_out(book, {str(d["out"]): d["book"].key for d in drafts.values() if d is not draft})
                     out.mkdir(parents=True, exist_ok=True)
+                    claim_folder(out, book)
+                    opts = options(job)
+                    key = reading_key(opts, language_for(book, opts))    # its row counts only the chapters this voice made
                     source = out / (".source" + epub.suffix.lower())   # kept so the queue survives a restart
                     shutil.copy2(epub, source)
                     if book.cover:
@@ -4446,12 +5309,13 @@ def serve_ui(args, port: int = 8765, open_browser: bool = True) -> int:
                             return self.reply({"error": "This book is being read right now."}, 409)
                         items[:] = [q for q in items if not (q["out"] == str(out) and q["status"] != "done")]
                         items.append({"id": str(int(time.time() * 1000)), "title": book.title, "epub": str(source), "out": str(out),
-                                      "chapters": chapters, "model": job.get("model"), "voice": job.get("voice"), "lang": job.get("lang"),
-                                      "iphone": bool(job.get("iphone")), "status": "waiting", "note": ""})
+                                      "chapters": chapters, "sizes": sizes_of(book, chapters),   # for the time of the whole queue
+                                      "model": job.get("model"), "voice": job.get("voice"), "lang": job.get("lang"),
+                                      "key": key, "iphone": bool(job.get("iphone")), "status": "waiting", "note": ""})
                         save_queue()
                     if drafts.pop(job.get("id"), None):    # its copy is in the book's folder now
                         shutil.rmtree(epub.parent, ignore_errors=True)
-                    self.reply({"ok": True})
+                    self.reply({"ok": True, "out": str(out).replace(str(Path.home()), "~")})
                 elif self.path == "/queue/order":          # books dragged in the list: the next one read is the first waiting
                     # Only the books not started yet move, among the places they hold: the one being read,
                     # and those finished, stay where they are.
@@ -4478,7 +5342,7 @@ def serve_ui(args, port: int = 8765, open_browser: bool = True) -> int:
                     with lock:
                         for q in items:
                             if q["status"] == "error":       # an explicit start is also a retry
-                                q["status"], q["note"] = "waiting", ""
+                                q["status"], q["note"], q["detail"] = "waiting", "", ""
                         save_queue()
                     state.running, state.stop, state.error, state.lines, state.current = True, False, "", [], ""
                     state.kind, state.title = "Getting ready", ""
@@ -4523,11 +5387,16 @@ def serve_ui(args, port: int = 8765, open_browser: bool = True) -> int:
             ids = [q["id"] for q in items]
         return f"Book {ids.index(state.book_id) + 1} of {len(ids)}" if state.book_id in ids else state.kind
 
+    def notice_lang() -> str:
+        return session["ui_lang"] or system_language()
+
     def run_queue() -> None:
         """Read the waiting books one after the other, in the order of the list."""
         if state.stop:                               # stopped before it began
             return
         resume_at_login(True)
+        ready = failed = 0                           # only the books read in this run: older done ones are not news
+        last = None
         while not state.stop:
             with lock:
                 item = next((q for q in items if q["status"] == "waiting"), None)
@@ -4539,30 +5408,52 @@ def serve_ui(args, port: int = 8765, open_browser: bool = True) -> int:
             state.current = f"Book {position} of {len(items)}, {item['title']}"
             state.kind, state.title, state.book_id = f"Book {position} of {len(items)}", item["title"], item["id"]
             state.percent, state.left, state.segments, state.now = 0, "", [], 0
+            state.left_s = state.pace = None
             state.load_t0 = 0.0
             state.log(f"=== {item['title']} ===")
-            status, note = "done", ""
+            status, note, detail, opening = "done", "", "", False
             try:
+                if not ffmpeg_exe():                 # the page wants an audiobook file: WAV files alone are not one
+                    raise SystemExit(NO_FFMPEG)
+                opening = True
                 book = open_book(Path(item["epub"]), args.min_chars)
+                opening = False
+                if not has_sizes(item):              # queued by an older version: the book is open, measuring is free
+                    item["sizes"] = sizes_of(book, item["chapters"])
                 opts = options(item)
                 note = "\n".join(run_book(book, item["chapters"], language_for(book, opts), opts, Path(item["out"])) or [])
             except (Stopped, KeyboardInterrupt):
                 status = "waiting"                   # its position is kept: it goes on from there next time
                 raise
             except BaseException as e:               # one bad book must not block the ones behind it
-                status, note = "error", (str(e) if isinstance(e, (SystemExit, ReadingError)) else f"{type(e).__name__}: {e}")[:200]
+                status, note, detail = "error", plain_failure(e, Path(item["out"]), opening), failure_detail(e)
                 state.log(f"Could not finish this book: {note}")
+                if detail:                           # the plain words for the page, the cause for the log
+                    state.log(f"Technical detail: {detail}")
+                import traceback
+                traceback.print_exc()                # to ~/Library/Logs/book2audio.log when started from the app
             finally:
                 with lock:
-                    item["status"], item["note"] = status, note
+                    item["status"], item["note"], item["detail"] = status, note, detail
                     try:
                         save_queue()
                     except OSError as e:             # a full disk: what went wrong with the book matters more
                         state.log(f"Could not save the queue: {e}")
-            notify(f"{item['title']} is ready to listen to." if status == "done" else f"{item['title']} could not be finished.")
+            ready += status == "done"
+            failed += status == "error"
+            with lock:
+                more = any(q["status"] == "waiting" for q in items)
+            if more:
+                notify(notice_text(status, notice_lang(), title=item["title"]))
+            else:                                    # folded into the end of the queue: two notifications close together get lost
+                last = (status, item["title"])
         if not state.stop:
             resume_at_login(False)
             state.log("The queue is finished.")
+            if ready + failed == 1 and last:         # a single book keeps its own message
+                notify(notice_text(last[0], notice_lang(), title=last[1]))
+            elif ready + failed > 1:
+                notify(notice_text("queue", notice_lang(), done=ready, failed=failed))
 
     url = f"http://127.0.0.1:{port}/"
     try:
@@ -4579,6 +5470,7 @@ def serve_ui(args, port: int = 8765, open_browser: bool = True) -> int:
         return 0
     threading.Thread(target=server.serve_forever, daemon=True).start()
     threading.Thread(target=load_published, daemon=True).start()
+    threading.Thread(target=measure_old_items, daemon=True).start()
     print(f"book2audio is running at {url}  (close this window or press Ctrl+C to quit)")
     if open_browser and not restarted:
         webbrowser.open(url)
@@ -4623,7 +5515,9 @@ def serve_ui(args, port: int = 8765, open_browser: bool = True) -> int:
         except BaseException as e:
             if job["kind"] == "queue" and not session["restart"]:
                 resume_at_login(False)               # the queue broke down: starting it at login would only break again
-            state.error = f"{type(e).__name__}: {e}" if not isinstance(e, SystemExit) else str(e)
+            state.error = plain_failure(e)
+            if failure_detail(e):                    # the plain words on the page, the cause in its log
+                state.log(f"Technical detail: {failure_detail(e)}")
             import traceback
             traceback.print_exc()
         finally:

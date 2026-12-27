@@ -23,13 +23,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import book2audio as b  # noqa: E402
 import pdf_fixtures  # noqa: E402
 
+REAL_NOTIFY = b.notify                               # the app fixture replaces it while the server runs
+
 PNG = bytes.fromhex("89504e470d0a1a0a0000000d4948445200000001000000010806000000"
                     "1f15c4890000000d49444154789c6360000002000154a24f5d0000000049454e44ae426082")
 TEXT = "<p>" + "Il était une fois une maison sur le quai, et personne ne savait qui l'habitait. " * 30 + "</p>"
 
 
-def epub_bytes(title="Le Quai", author="Jeanne Exemple", chapters=("Premier", "Second", "Troisième"), cover=True):
-    """A small EPUB in memory, with its cover when asked."""
+def epub_bytes(title="Le Quai", author="Jeanne Exemple", chapters=("Premier", "Second", "Troisième"), cover=True, extra_meta=""):
+    """A small EPUB in memory, with its cover when asked, and extra_meta inside its <metadata>."""
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w") as z:
         z.writestr("mimetype", "application/epub+zip")
@@ -41,7 +43,7 @@ def epub_bytes(title="Le Quai", author="Jeanne Exemple", chapters=("Premier", "S
             z.writestr("cover.png", PNG)
         z.writestr("book.opf", '<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="2.0">'
                    f'<metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>{title}</dc:title><dc:creator>{author}</dc:creator>'
-                   f'<dc:language>fr</dc:language></metadata><manifest>{items}</manifest><spine>'
+                   f'<dc:language>fr</dc:language>{extra_meta}</metadata><manifest>{items}</manifest><spine>'
                    + "".join(f'<itemref idref="c{i}"/>' for i in range(len(chapters))) + '</spine></package>')
         for i, name in enumerate(chapters):
             z.writestr(f"c{i}.xhtml", f"<html><body><h1>{name}</h1>{TEXT}</body></html>")
@@ -167,10 +169,11 @@ def test_status_has_what_the_page_reads(app):
     status, s = call(app["url"], "/status")
     assert status == 200
     for key in ("running", "lines", "i", "total", "error", "percent", "left", "current", "preview", "queue", "compare",
-                "segments", "speeds", "machine", "samples", "sample_errors", "my_voices", "boot", "kind", "title", "book_done"):
+                "segments", "speeds", "machine", "samples", "sample_errors", "my_voices", "boot", "kind", "title", "book_done", "book_made"):
         assert key in s, key
     assert isinstance(s["queue"], list) and isinstance(s["lines"], list) and isinstance(s["boot"], str)
     assert {"chip", "memory_gb"} <= set(s["machine"])
+    assert s["speeds"] and all(v > 0 for v in s["speeds"].values())
     # the page tells a restart from the boot value: it must not change between two looks
     assert call(app["url"], "/status")[1]["boot"] == s["boot"]
 
@@ -213,6 +216,9 @@ def test_open_a_pdf(app):
         assert {"n", "title", "minutes", "done", "skip"} <= set(c) and c["done"] is False
     assert book["out"].startswith("~")                     # the home folder is not spelled out on the page
     assert "languages" in book["catalog"] and "voices" in book["catalog"]
+    # the order the page goes through for a faster model: the recommended one is in it
+    assert isinstance(book["catalog"]["order"]["fr"], list)
+    assert book["catalog"]["recommended"]["fr"] in book["catalog"]["order"]["fr"]
 
 
 def test_open_an_epub_with_its_cover(app):
@@ -261,6 +267,17 @@ def test_a_broken_file_gives_a_clear_error_and_the_server_lives_on(app, name, da
     assert status == 400 and name in reply["error"], reply
     assert alive(app["url"])
     open_book(app, "pdf")                                     # and the next book still opens
+
+
+def test_open_tells_the_series_and_volume(app):
+    series = '<meta name="calibre:series" content="Fondation"/><meta name="calibre:series_index" content="2.0"/>'
+    status, reply = call(app["url"], "/open", headers={"X-Name": "fondation.epub", "X-Background": "1"},
+                         raw=epub_bytes(title="Fondation et Empire", extra_meta=series))
+    assert status == 200 and (reply["series"], reply["volume"]) == ("Fondation", "2")
+    plain = call(app["url"], "/open", headers={"X-Name": "quai.epub", "X-Background": "1"}, raw=epub_bytes())[1]
+    assert (plain["series"], plain["volume"]) == ("", "")
+    for draft in (reply, plain):
+        call(app["url"], "/discard", {"id": draft["id"]})
 
 
 def test_broken_epub_says_so(app):
@@ -392,21 +409,163 @@ def test_a_book_that_cannot_be_opened_does_not_block_the_next(app):
     Path(first["epub"]).unlink()                           # the kept copy was deleted meanwhile
     call(url, "/queue/start")
     s = wait_until(lambda: (lambda s: s if [q["status"] for q in s["queue"]] == ["error", "running"] else None)(call(url, "/status")[1]))
-    assert s["queue"][0]["note"]
+    # what to do, in plain words; the technical cause is kept beside it, and saved with the queue
+    assert s["queue"][0]["note"] == b.BOOK_GONE
+    assert "FileNotFoundError" in s["queue"][0]["detail"]
+    assert json.loads(b.QUEUE_FILE.read_text())[0]["detail"] == s["queue"][0]["detail"]
+    assert s["queue"][1]["detail"] == ""
     idle(url)
     # an explicit start is also a retry: the book in error is waiting again
     call(url, "/queue/start")
     wait_until(lambda: call(url, "/status")[1]["queue"][1]["status"] == "running")
-    assert call(url, "/status")[1]["queue"][0]["status"] == "error"   # tried again, still missing
+    again = call(url, "/status")[1]["queue"][0]
+    assert again["status"] == "error" and again["note"] == b.BOOK_GONE   # tried again, still missing
+    assert "FileNotFoundError" in again["detail"]
     clear_queue(url)
 
 
-def test_start_with_an_empty_queue_finishes_at_once(app):
+def test_an_unexpected_failure_is_said_plainly_and_kept_in_the_log(app, monkeypatch):
     url = app["url"]
     clear_queue(url)
+    def broken(book, selection, language, args, out_dir):
+        raise ValueError("odd thing")
+    monkeypatch.setattr(b, "run_book", broken)
+    call(url, "/queue/add", {"id": open_book(app, "pdf")["id"], "chapters": [1]})
+    call(url, "/queue/start")
+    s = wait_until(lambda: (lambda s: s if not s["running"] and s["queue"][0]["status"] == "error" else None)(call(url, "/status")[1]))
+    assert s["queue"][0]["note"] == b.SOMETHING_WENT_WRONG
+    assert s["queue"][0]["detail"] == "ValueError: odd thing"
+    assert any("Technical detail: ValueError: odd thing" in line for line in s["lines"])
+    clear_queue(url)
+
+
+def test_a_missing_ffmpeg_fails_the_book_plainly(app, monkeypatch):
+    # without ffmpeg there would only be WAV files and no audiobook: the book fails, saying what to do
+    url = app["url"]
+    clear_queue(url)
+    monkeypatch.setattr(b, "ffmpeg_exe", lambda: None)
+    call(url, "/queue/add", {"id": open_book(app, "pdf")["id"], "chapters": [1]})
+    call(url, "/queue/start")
+    s = wait_until(lambda: (lambda s: s if not s["running"] and s["queue"][0]["status"] != "waiting" else None)(call(url, "/status")[1]))
+    assert s["queue"][0]["status"] == "error" and s["queue"][0]["note"] == b.NO_FFMPEG
+    clear_queue(url)
+
+
+def test_start_with_an_empty_queue_finishes_at_once(app, monkeypatch):
+    url = app["url"]
+    clear_queue(url)
+    sent = []
+    monkeypatch.setattr(b, "notify", sent.append)
     assert call(url, "/queue/start")[0] == 200
     s = wait_until(lambda: (lambda s: s if not s["running"] else None)(call(url, "/status")[1]))
     assert not s["error"] and "The queue is finished." in s["lines"]
+    assert sent == []                            # nothing read: nothing to tell
+
+
+def test_a_stopped_queue_sends_no_notification(app, monkeypatch):
+    url = app["url"]
+    clear_queue(url)
+    sent = []
+    monkeypatch.setattr(b, "notify", sent.append)
+    call(url, "/queue/add", {"id": open_book(app, "epub")["id"], "chapters": [1]})
+    assert call(url, "/queue/start")[0] == 200
+    wait_until(lambda: call(url, "/status")[1]["queue"][0]["status"] == "running")
+    idle(url)
+    assert sent == []                            # paused, not finished
+
+
+@pytest.mark.parametrize("kind, lang, done, failed, expected", [
+    ("queue", "en", 3, 0, "The queue is finished: 3 books ready."),
+    ("queue", "en", 1, 0, "The queue is finished: 1 book ready."),
+    ("queue", "en", 0, 2, "The queue is finished: no book ready, 2 could not be finished."),
+    ("queue", "en", 2, 1, "The queue is finished: 2 books ready, 1 could not be finished."),
+    ("queue", "fr", 3, 0, "La file d'attente est terminée : 3 livres prêts."),
+    ("queue", "fr", 1, 0, "La file d'attente est terminée : 1 livre prêt."),
+    ("queue", "fr", 0, 1, "La file d'attente est terminée : aucun livre prêt, 1 n'a pas pu être terminé."),
+    ("queue", "fr", 2, 2, "La file d'attente est terminée : 2 livres prêts, 2 n'ont pas pu être terminés."),
+    ("queue", "de", 2, 0, "The queue is finished: 2 books ready."),
+    ("done", "en", 0, 0, "Le Quai is ready to listen to."),
+    ("error", "en", 0, 0, "Le Quai could not be finished."),
+    ("done", "fr", 0, 0, "Le livre audio « Le Quai » est prêt."),
+    ("error", "fr", 0, 0, "Le livre « Le Quai » n'a pas pu être terminé."),
+    ("done", "de", 0, 0, "Le Quai is ready to listen to."),
+])
+def test_notice_text_plurals(kind, lang, done, failed, expected):
+    assert b.notice_text(kind, lang, title="Le Quai", done=done, failed=failed) == expected
+
+
+def test_a_french_notification_without_the_helper_app_reaches_applescript_as_text(tmp_path, monkeypatch):
+    # AppleScript reads no \u escape: the text is passed to osascript as an argument, word for word
+    calls = []
+
+    class Done:
+        returncode = 0
+    monkeypatch.setattr(b.sys, "platform", "darwin")
+    monkeypatch.setattr(b, "NOTIFIER", tmp_path / "missing.app")
+    monkeypatch.setattr(b.subprocess, "run", lambda command, **k: calls.append(command) or Done())
+    for message, shown in ((b.notice_text("done", "fr", title='Les "Misérables"\n\\'), 'Le livre audio « Les "Misérables" \\ » est prêt.'),
+                           ("-e quoi", "\u200b-e quoi")):
+        calls.clear()
+        REAL_NOTIFY(message)
+        (command,) = calls
+        assert command[0] == "osascript" and command[-1] == shown
+        script = "\n".join(command[2:-1:2])
+        assert "\\u" not in script and "Mis" not in script and "argv" in script
+
+
+def test_system_language(monkeypatch):
+    class Done:
+        stdout = '(\n    "fr-FR",\n    "en-FR"\n)\n'
+    monkeypatch.setattr(b.sys, "platform", "darwin")
+    monkeypatch.setattr(b.subprocess, "run", lambda *a, **k: Done())
+    b.system_language.cache_clear()
+    try:
+        assert b.system_language() == "fr"
+
+        def missing(*a, **k):
+            raise FileNotFoundError("defaults")
+        monkeypatch.setattr(b.subprocess, "run", missing)
+        b.system_language.cache_clear()
+        assert b.system_language() == "en"
+        monkeypatch.setattr(b.sys, "platform", "linux")
+        monkeypatch.setenv("LANG", "fr_FR.UTF-8")
+        b.system_language.cache_clear()
+        assert b.system_language() == "fr"
+    finally:
+        b.system_language.cache_clear()           # the next test reads the real one again
+
+
+def test_one_notification_at_the_end_of_the_queue_in_the_page_language(tmp_path, monkeypatch):
+    monkeypatch.setattr(b, "REPORT", b.REPORT)
+    sent = []
+    monkeypatch.setattr(b, "notify", sent.append)
+    monkeypatch.setattr(b, "system_language", lambda: "en")      # the page's language wins over the Mac's
+    monkeypatch.setattr(b, "resume_at_login", lambda on: None)
+    monkeypatch.setattr(b, "load_published", lambda: None)
+    monkeypatch.setattr(b, "run_book", lambda book, selection, language, args, out_dir: [])
+    queue = [{"id": "0", "title": "Ancien", "epub": str(tmp_path / "ancien.epub"), "out": str(tmp_path / "ancien"),
+              "chapters": [1], "status": "done", "note": ""}]          # read in an earlier run: not counted
+    for i, title in enumerate(("Un", "Deux", "Trois"), 1):
+        source = tmp_path / f"{title}.epub"
+        if title != "Trois":                                         # Trois is missing: it ends in error
+            source.write_bytes(epub_bytes(title=title))
+        queue.append({"id": str(i), "title": title, "epub": str(source), "out": str(tmp_path / title),
+                      "chapters": [1], "status": "waiting", "note": ""})
+    queue_file = tmp_path / ".queue.json"
+    queue_file.write_text(json.dumps(queue))
+    monkeypatch.setattr(b, "QUEUE_FILE", queue_file)
+    url, thread = start_server(free_port())
+    try:
+        assert get(url, "/status?lang=fr")[0] == 200            # the page, open in French
+        assert call(url, "/queue/start")[0] == 200
+        wait_until(lambda: len(sent) == 3)
+        s = wait_until(lambda: (lambda s: s if not s["running"] else None)(call(url, "/status")[1]))
+        assert sent == ["Le livre audio « Un » est prêt.", "Le livre audio « Deux » est prêt.",
+                        "La file d'attente est terminée : 2 livres prêts, 1 n'a pas pu être terminé."]
+        assert "The queue is finished." in s["lines"]
+    finally:
+        call(url, "/quit")
+        thread.join(10)
 
 
 def test_queue_order_validation(app):
@@ -462,11 +621,31 @@ def test_queue_file_comes_back_after_a_restart(app, tmp_path, monkeypatch):
             time.sleep(0.05)
         assert [(q["id"], q["status"]) for q in queue] == [("1", "error"), ("2", "done"), ("3", "error")]
         assert queue[0]["done"] == 1 and queue[0]["chapters"] == 2        # the chapter already made is counted
-        assert queue[2]["note"] == "boom"
+        assert queue[0]["note"] == b.BOOK_GONE
+        assert queue[2]["note"] == "boom" and queue[2]["detail"] == ""     # a row saved before details were kept
     finally:
         call(url, "/quit")
         thread.join(10)
     assert not thread.is_alive()
+
+
+def test_a_queued_book_resumes_in_the_folder_it_was_given(app, tmp_path, monkeypatch):
+    # queued before folders were chosen by book: its folder is used as saved, never chosen again
+    old = app["home"] / "Audiobooks" / "Vieux nom"
+    old.mkdir(parents=True)
+    (old / ".source.epub").write_bytes(epub_bytes(title="Tome 9"))
+    queue_file = tmp_path / ".queue.json"
+    queue_file.write_text(json.dumps([{"id": "1", "title": "Tome 9", "epub": str(old / ".source.epub"), "out": str(old),
+                                       "chapters": [1], "status": "running", "note": ""}]))
+    given = []
+    monkeypatch.setattr(b, "run_book", lambda book, selection, language, args, out_dir: given.append(out_dir) or [])
+    url, thread, errors = start_on(queue_file, monkeypatch)
+    try:
+        assert not errors, errors
+        wait_until(lambda: call(url, "/status")[1]["queue"][0]["status"] == "done")
+        assert given == [old]
+    finally:
+        stop_server(url, thread, errors)
 
 
 def start_on(queue_file, monkeypatch):
@@ -604,6 +783,184 @@ def test_audio_range_past_the_end(app):
     assert status == 416
 
 
+# ---- a finished book played in the page ----
+
+def queue_of(tmp_path, *rows):
+    """A queue file with these books (id, title, status), each in its own folder under tmp_path."""
+    queue_file = tmp_path / ".queue.json"
+    items = []
+    for id_, title, status in rows:
+        out = tmp_path / id_ / title
+        out.mkdir(parents=True)
+        items.append({"id": id_, "title": title, "epub": str(out / ".source.epub"), "out": str(out), "chapters": [1, 2],
+                      "status": status, "note": ""})
+    queue_file.write_text(json.dumps(items))
+    return queue_file, [Path(q["out"]) for q in items]
+
+
+def head(url, path):
+    conn = http.client.HTTPConnection("127.0.0.1", int(url.rsplit(":", 1)[1]), timeout=10)
+    conn.request("HEAD", path)
+    r = conn.getresponse()
+    try:
+        return r.status, dict(r.getheaders()), r.read()
+    finally:
+        conn.close()
+
+
+def listen(url, id_):
+    status, _, body = get(url, f"/listen?id={id_}")
+    return status, json.loads(body)
+
+
+def test_queued_audiobook_is_served_in_ranges(app, tmp_path, monkeypatch):
+    queue_file, (out,) = queue_of(tmp_path, ("1", "Le Livre", "done"))
+    data = bytes(range(256)) * 4000                       # about 1 MB
+    (out / "Le Livre.m4b").write_bytes(data)
+    (out / "01 - Un.mp3").write_bytes(b"ID3 not really")
+    size, path = len(data), "/audio?id=1&f=Le%20Livre.m4b"
+    url, thread, errors = start_on(queue_file, monkeypatch)
+    try:
+        assert not errors, errors
+        status, headers, body = get(url, path)
+        assert status == 200 and body == data and headers["Content-Type"] == "audio/mp4"
+        assert headers["Accept-Ranges"] == "bytes" and headers["Cache-Control"] == "no-store"
+        status, headers, body = get(url, path, headers={"Range": "bytes=1000-1999"})
+        assert status == 206 and body == data[1000:2000] and headers["Content-Range"] == f"bytes 1000-1999/{size}"
+        status, _, body = get(url, path, headers={"Range": "bytes=-24"})
+        assert status == 206 and body == data[-24:]
+        for wrong in ("bytes=20-10", f"bytes={size}-", "bytes=-0"):        # backwards, past the end, nothing
+            status, headers, _ = get(url, path, headers={"Range": wrong})
+            assert status == 416 and headers["Content-Range"] == f"bytes */{size}", wrong
+        status, _, body = get(url, path, headers={"Range": "bytes=0-1,5-6"})   # several ranges: the whole file
+        assert status == 200 and body == data
+        status, headers, body = head(url, path)
+        assert status == 200 and headers["Content-Length"] == str(size) and body == b""
+        assert head(url, "/audio?id=1&f=missing.m4b")[0] == 404 and head(url, "/status")[0] == 404
+        assert get(url, "/audio?id=1&f=01%20-%20Un.mp3")[1]["Content-Type"] == "audio/mpeg"
+    finally:
+        stop_server(url, thread, errors)
+
+
+def test_queued_audio_never_leaves_its_folder(app, tmp_path, monkeypatch):
+    queue_file, (out,) = queue_of(tmp_path, ("1", "Le Livre", "done"))
+    (out / "Le Livre.m4b").write_bytes(b"the book")
+    for name in ("secret.m4a", "secret.wav"):
+        (tmp_path / name).write_bytes(b"secret")
+        (out.parent / name).write_bytes(b"secret")
+    for name in (".tmp-Le Livre.m4b", "cover.jpg", ".queue.json", ".made_with.json"):
+        (out / name).write_bytes(b"secret")
+    (out / "lien.m4a").symlink_to(tmp_path / "secret.m4a")   # a link in the folder that leads out of it
+    url, thread, errors = start_on(queue_file, monkeypatch)
+    try:
+        assert not errors, errors
+        for query in ("id=1&f=../secret.m4a", "id=1&f=..%2Fsecret.m4a", "id=1&f=%2e%2e/secret.wav",
+                      f"id=1&f={tmp_path / 'secret.wav'}", "id=1&f=.tmp-Le%20Livre.m4b", "id=1&f=cover.jpg",
+                      "id=1&f=.queue.json", "id=1&f=.made_with.json", "id=1&f=", "id=1&f=.", "id=1&f=..", "id=1",
+                      "id=9&f=Le%20Livre.m4b", "id=../x&f=Le%20Livre.m4b", "id=&f=Le%20Livre.m4b", "id=1&f=lien.m4a"):
+            status, _, body = get(url, "/audio?" + query)
+            assert status == 404 and b"secret" not in body, query
+        assert get(url, "/audio?id=1&f=Le%20Livre.m4b")[2] == b"the book"
+    finally:
+        stop_server(url, thread, errors)
+
+
+def test_audio_streams_and_survives_a_dropped_connection(app, tmp_path, monkeypatch, capsys):
+    queue_file, (out,) = queue_of(tmp_path, ("1", "Le Livre", "done"))
+    data = bytes(range(256)) * 32000                      # 8 MB: more than a socket holds
+    (out / "Le Livre.m4b").write_bytes(data)
+    url, thread, errors = start_on(queue_file, monkeypatch)
+    try:
+        assert not errors, errors
+
+        def whole_file_in_memory(self):
+            raise AssertionError(f"{self} read whole")
+        monkeypatch.setattr(Path, "read_bytes", whole_file_in_memory)
+        status, _, body = get(url, "/audio?id=1&f=Le%20Livre.m4b", headers={"Range": "bytes=100-"})
+        assert status == 206 and body == data[100:]
+        port = int(url.rsplit(":", 1)[1])
+        for _ in range(3):                                # the browser drops a range when the player seeks
+            with socket.create_connection(("127.0.0.1", port), timeout=10) as sock:
+                sock.sendall(f"GET /audio?id=1&f=Le%20Livre.m4b HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n".encode())
+                assert sock.recv(12).startswith(b"HTTP/1.0 200")
+        time.sleep(0.5)
+        assert alive(url)
+        assert "Traceback" not in capsys.readouterr().err
+    finally:
+        monkeypatch.undo()
+        stop_server(url, thread, errors)
+
+
+def test_status_says_when_a_book_can_be_played(app, tmp_path, monkeypatch):
+    queue_file, outs = queue_of(tmp_path, ("1", "Le Livre", "done"), ("2", "Sans livre", "done"), ("3", "Attend", "waiting"),
+                                ("4", "Rien", "done"), ("5", "Raté", "error"))
+    (outs[0] / "Le Livre.m4b").write_bytes(b"not audio")
+    (outs[1] / "01 - Premier.wav").write_bytes(b"x")
+    (outs[1] / ".tmp-02 - Second.wav").write_bytes(b"x")
+    (outs[2] / "Attend.m4b").write_bytes(b"x")
+    (outs[3] / "cover.jpg").write_bytes(b"x")
+    (outs[4] / "Raté.m4b").write_bytes(b"x")
+    url, thread, errors = start_on(queue_file, monkeypatch)
+    try:
+        assert not errors, errors
+        assert [q["listen"] for q in call(url, "/status")[1]["queue"]] == [True, True, False, False, True]
+        assert listen(url, "1") == (200, {"title": "Le Livre", "file": "Le Livre.m4b", "chapters": []})
+        assert listen(url, "2") == (200, {"title": "Sans livre", "file": "",
+                                          "chapters": [{"title": "Premier", "file": "01 - Premier.wav"}]})
+        for wanted in ("9", "4", "3", ""):
+            assert listen(url, wanted) == (404, {"error": "No audio yet for this book."}), wanted
+    finally:
+        stop_server(url, thread, errors)
+
+
+def test_a_finished_book_added_again_cannot_be_played_while_waiting_or_read(app, tmp_path, monkeypatch):
+    # the same book added again (another voice): its finished row shares the folder that will be rewritten or trashed
+    queue_file, (out,) = queue_of(tmp_path, ("1", "Le Quai", "done"))
+    (out / "Le Quai.m4b").write_bytes(b"old audiobook, about to be rewritten")
+    items = json.loads(queue_file.read_text())
+    queue_file.write_text(json.dumps(items + [{**items[0], "id": "2", "status": "waiting"}]))
+    url, thread, errors = start_on(queue_file, monkeypatch)
+    try:
+        assert not errors, errors
+        assert [q["listen"] for q in call(url, "/status")[1]["queue"]] == [False, False]
+        assert listen(url, "1")[0] == 404
+        assert get(url, "/audio?id=1&f=Le%20Quai.m4b")[0] == 404
+    finally:
+        stop_server(url, thread, errors)
+
+
+def test_chapters_from_100_on_are_offered_in_order(app, tmp_path, monkeypatch):
+    queue_file, (out,) = queue_of(tmp_path, ("1", "Long", "done"))
+    for name in ("100 - Cent.m4a", "11 - Onze.m4a", "99 - Fin - ou presque.m4a", "101 - Cent un.m4a", "02 - Deux.m4a"):
+        (out / name).write_bytes(b"x")
+    url, thread, errors = start_on(queue_file, monkeypatch)
+    try:
+        assert not errors, errors
+        status, found = listen(url, "1")
+        assert status == 200 and found["chapters"] == [
+            {"title": "Deux", "file": "02 - Deux.m4a"}, {"title": "Onze", "file": "11 - Onze.m4a"},
+            {"title": "Fin - ou presque", "file": "99 - Fin - ou presque.m4a"},
+            {"title": "Cent", "file": "100 - Cent.m4a"}, {"title": "Cent un", "file": "101 - Cent un.m4a"}]
+        assert get(url, "/audio?id=1&f=100%20-%20Cent.m4a")[0] == 200
+    finally:
+        stop_server(url, thread, errors)
+
+
+def test_a_book_being_read_cannot_be_played(app):
+    url = app["url"]
+    clear_queue(url)
+    shown = open_book(app, "epub")
+    call(url, "/queue/add", {"id": shown["id"], "chapters": [1]})
+    call(url, "/queue/start")
+    q = wait_until(lambda: (lambda q: q if q["status"] == "running" else None)(call(url, "/status")[1]["queue"][0]))
+    out = app["home"] / "Audiobooks" / "Le Quai"
+    (out / "Le Quai.m4b").write_bytes(b"being written")
+    assert not call(url, "/status")[1]["queue"][0]["listen"]
+    assert listen(url, q["id"])[0] == 404
+    assert get(url, f"/audio?id={q['id']}&f=Le%20Quai.m4b")[0] == 404
+    clear_queue(url)
+
+
 def test_cover_and_voice_refuse_paths(app):
     url = app["url"]
     secret = app["home"] / "secret.png"
@@ -711,7 +1068,9 @@ def test_an_interrupted_reading_carries_on_by_itself(tmp_path, monkeypatch, at_l
     # after a crash the app is opened again by hand: the page opens and the reading carries on;
     # at login it is started by the system: the reading carries on, and no page pops up
     monkeypatch.setattr(b, "REPORT", b.REPORT)
-    monkeypatch.setattr(b, "notify", lambda message: None)
+    sent = []
+    monkeypatch.setattr(b, "notify", sent.append)
+    monkeypatch.setattr(b, "system_language", lambda: "fr")      # no page asked: the Mac's language
     monkeypatch.setattr(b, "resume_at_login", lambda on: None)
     monkeypatch.setattr(b, "load_published", lambda: None)
     if at_login:
@@ -741,6 +1100,8 @@ def test_an_interrupted_reading_carries_on_by_itself(tmp_path, monkeypatch, at_l
         assert read == ["Le Quai"]
         assert q[0]["note"] == "1 passage the voice could not read was left out."
         assert opened == ([] if at_login else [f"{url}/"])
+        wait_until(lambda: sent)
+        assert sent == ["Le livre audio « Le Quai » est prêt."]    # a single book: its own message, no summary
     finally:
         call(url, "/quit")
         thread.join(10)
@@ -751,3 +1112,162 @@ def _up(url):
         return urllib.request.urlopen(url + "/status", timeout=1).status == 200
     except OSError:
         return False
+
+
+# ---- two books with the same title ----
+
+def test_two_books_with_the_same_title_do_not_share_a_folder(app):
+    url = app["url"]
+    clear_queue(url)
+    first = epub_bytes(title="Tome 1", author="Anne A", chapters=("Chapitre 1", "Chapitre 2"))
+    second = epub_bytes(title="Tome 1", author="Bruno B", chapters=("Chapitre 1", "Chapitre 2"), cover=False)
+    a = call(url, "/open", headers={"X-Name": "tome1.epub"}, raw=first)[1]
+    b2 = call(url, "/open", headers={"X-Name": "tome1.epub", "X-Background": "1"}, raw=second)[1]
+    assert a["out"] == "~/Audiobooks/Tome 1" and b2["out"] == "~/Audiobooks/Tome 1 - Bruno B"
+    assert call(url, "/queue/add", {"id": a["id"], "chapters": [1]})[1]["out"] == "~/Audiobooks/Tome 1"
+    assert call(url, "/queue/start")[0] == 200
+    wait_until(lambda: call(url, "/status")[1]["queue"][0]["status"] == "running")
+    # the other "Tome 1" is not the one being read: it is queued beside it, not refused or replaced
+    status, reply = call(url, "/queue/add", {"id": b2["id"], "chapters": [1, 2]})
+    assert status == 200 and reply["out"] == "~/Audiobooks/Tome 1 - Bruno B"
+    queue = call(url, "/status")[1]["queue"]
+    assert len(queue) == 2 and [q["cover"] for q in queue] == [True, False]
+    saved = json.loads(b.QUEUE_FILE.read_text())
+    assert [Path(q["epub"]).read_bytes() for q in saved] == [first, second]
+    idle(url)
+    # a chapter made for the first book is done for it, not for the second
+    (app["home"] / "Audiobooks" / "Tome 1" / "01 - Chapitre 1.m4a").write_bytes(b"x")
+    again = call(url, "/open", headers={"X-Name": "tome1.epub"}, raw=first)[1]
+    other = call(url, "/open", headers={"X-Name": "tome1.epub", "X-Background": "1"}, raw=second)[1]
+    assert again["out"] == "~/Audiobooks/Tome 1" and other["out"] == "~/Audiobooks/Tome 1 - Bruno B"
+    assert [c["done"] for c in again["chapters"]] == [True, False]
+    assert [c["done"] for c in other["chapters"]] == [False, False]
+    call(url, "/discard", {"ids": [again["id"], other["id"]]})
+    clear_queue(url)
+
+
+# ---- chapters made with another voice ----
+
+def reading(voice, model="pocket", lang="fr"):
+    return b.reading_key(argparse.Namespace(model=model, voice=voice, speed=1.0, lang_code=None), lang)
+
+
+def made_folder(app, title, voice, data: bytes):
+    """A book's folder, made by the page from this EPUB (its .source), holding its first chapter, made with this voice."""
+    out = app["home"] / "Audiobooks" / title
+    out.mkdir(parents=True, exist_ok=True)
+    (out / ".source.epub").write_bytes(data)
+    (out / "01 - Premier.m4a").write_bytes(b"x")
+    b.save_made_with(out, {"01 - Premier.m4a": reading(voice)})
+    return out
+
+
+def test_open_says_which_voice_made_each_chapter(app):
+    url = app["url"]
+    data = epub_bytes(title="Faite avant")
+    made_folder(app, "Faite avant", "juergen", data)
+    book = call(url, "/open", headers={"X-Name": "faite.epub"}, raw=data)[1]
+    assert book["out"] == "~/Audiobooks/Faite avant"
+    assert [c["done"] for c in book["chapters"]] == [True, False, False]
+    assert book["chapters"][0]["made"] == {"model": "pocket", "voice": "juergen", "lang": "fr", "same": True}
+    assert book["chapters"][1]["made"] is None
+    assert call(url, "/status")[1]["book_made"] == {"1": {"model": "pocket", "voice": "juergen", "lang": "fr", "same": True}}
+    call(url, "/discard", {"ids": [book["id"]]})
+
+
+def test_the_server_says_whether_a_chapter_is_the_same_reading(app):
+    # the page shows "done" only for what run_book keeps: decided by the server, with every part of the reading key
+    url = app["url"]
+    data = epub_bytes(title="Faite ailleurs")
+    out = made_folder(app, "Faite ailleurs", "juergen", data)
+    files = {"01 - Premier.m4a": {**reading("juergen"), "lang": "fr-fr"},     # the command line, dc:language fr-FR
+             "02 - Second.m4a": {**reading("juergen"), "speed": 1.2},         # --speed 1.2: the page cannot choose it
+             "03 - Troisième.m4a": {**reading("juergen"), "lang_code": "f"}}   # --lang-code
+    for name in files:
+        (out / name).write_bytes(b"x")
+    b.save_made_with(out, files)
+    book = call(url, "/open", headers={"X-Name": "ailleurs.epub"}, raw=data)[1]
+    assert [c["made"] for c in book["chapters"]] == [
+        {"model": "pocket", "voice": "juergen", "lang": "fr", "same": True},
+        {"model": "pocket", "voice": "juergen", "lang": "fr", "same": False},
+        {"model": "pocket", "voice": "juergen", "lang": "fr", "same": False}]
+    assert [m["same"] for m in call(url, "/status")[1]["book_made"].values()] == [True, False, False]
+    call(url, "/discard", {"ids": [book["id"]]})
+
+
+def test_queue_count_ignores_chapters_of_another_voice(app, tmp_path, monkeypatch):
+    url = app["url"]
+    clear_queue(url)
+    data = epub_bytes(title="Autre voix")
+    out = made_folder(app, "Autre voix", "a", data)
+    book = call(url, "/open", headers={"X-Name": "autre.epub"}, raw=data)[1]
+    call(url, "/queue/add", {"id": book["id"], "chapters": [1, 2], "model": "pocket", "voice": "b", "lang": "fr"})
+    assert call(url, "/status")[1]["queue"][0]["done"] == 0                  # chapter 1 will be read again with voice b
+    assert json.loads(b.QUEUE_FILE.read_text())[0]["key"] == reading("b")
+    book = call(url, "/open", headers={"X-Name": "autre.epub"}, raw=data)[1]
+    call(url, "/queue/add", {"id": book["id"], "chapters": [1, 2], "model": "pocket", "voice": "a", "lang": "fr"})
+    assert call(url, "/status")[1]["queue"][0]["done"] == 1                  # the same voice: chapter 1 is done
+    clear_queue(url)
+    # a queue saved before the record existed has no key: its count is the files, as before
+    queue_file = tmp_path / ".queue.json"
+    queue_file.write_text(json.dumps([{"id": "1", "title": "Autre voix", "epub": str(out / ".source.epub"), "out": str(out),
+                                       "chapters": [1, 2], "model": "pocket", "voice": "b", "lang": "fr", "status": "done", "note": ""}]))
+    url2, thread, errors = start_on(queue_file, monkeypatch)
+    try:
+        assert not errors, errors
+        assert call(url2, "/status")[1]["queue"][0]["done"] == 1
+    finally:
+        stop_server(url2, thread, errors)
+
+
+# ---- the time of the whole queue
+
+def queue_book(app, title, chapters, model="pocket"):
+    book = call(app["url"], "/open", headers={"X-Name": f"{title}.epub"}, raw=epub_bytes(title=title))[1]
+    assert call(app["url"], "/queue/add", {"id": book["id"], "chapters": chapters, "model": model, "lang": "fr"})[0] == 200
+    return next(q for q in json.loads(b.QUEUE_FILE.read_text()) if q["title"] == title)
+
+
+def test_queued_book_keeps_its_chapter_sizes(app):
+    clear_queue(app["url"])
+    item = queue_book(app, "Les Tailles", [2, 3])
+    assert item["chapters"] == [2, 3] and len(item["sizes"]) == 2 and all(n > 1000 for n in item["sizes"])
+    clear_queue(app["url"])
+
+
+def test_status_gives_the_time_for_the_waiting_queue(app, monkeypatch):
+    url = app["url"]
+    clear_queue(url)
+    monkeypatch.setattr(b, "_synth_cache", {})                # no model loaded: the first load counts
+    b.SPEEDS_FILE.parent.mkdir(parents=True, exist_ok=True)
+    b.SPEEDS_FILE.write_text(json.dumps({"pocket": 2.0}))
+    b.LOAD_FILE.write_text(json.dumps({"pocket": 7}))
+    try:
+        one, two = queue_book(app, "Premier tome", [1, 2]), queue_book(app, "Second tome", [1, 2, 3])
+        expected = 7 + (sum(one["sizes"]) + sum(two["sizes"])) / 15 / 2.0
+        assert abs(call(url, "/status")[1]["queue_left"] - expected) < 0.01
+        call(url, "/queue/remove", {"id": two["id"]})
+        assert abs(call(url, "/status")[1]["queue_left"] - (7 + sum(one["sizes"]) / 15 / 2.0)) < 0.01
+        queue_book(app, "Sans vitesse", [1], model="kyutai")    # never measured anywhere: no time rather than a wrong one
+        assert call(url, "/status")[1]["queue_left"] is None
+        clear_queue(url)
+        assert call(url, "/status")[1]["queue_left"] is None
+    finally:
+        b.SPEEDS_FILE.unlink()
+        b.LOAD_FILE.unlink()
+
+
+def test_an_old_queue_file_gets_its_sizes(app, tmp_path, monkeypatch):
+    folder = tmp_path / "Ancien"
+    folder.mkdir()
+    (folder / ".source.epub").write_bytes(epub_bytes(title="Ancien"))
+    queue_file = tmp_path / ".queue.json"
+    queue_file.write_text(json.dumps([{"id": "1", "title": "Ancien", "epub": str(folder / ".source.epub"), "out": str(folder),
+                                       "chapters": [1, 3], "model": "pocket", "lang": "fr", "status": "waiting", "note": ""}]))
+    url, thread, errors = start_on(queue_file, monkeypatch)
+    try:
+        assert not errors, errors
+        wait_until(lambda: call(url, "/status")[1]["queue_left"] is not None)
+        assert len(json.loads(queue_file.read_text())[0]["sizes"]) == 2       # measured once, and kept
+    finally:
+        stop_server(url, thread, errors)
