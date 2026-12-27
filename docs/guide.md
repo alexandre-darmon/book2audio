@@ -44,7 +44,7 @@ The language is read from the book, and you can change it in the page. For each 
 
 | Model | Languages | Notes |
 |---|---|---|
-| Voxtral 4-bit (Mistral) | French, English, Spanish, German, Italian, Portuguese, Dutch, Hindi, Arabic | The default wherever it speaks the language. Natural, 2.7x real time on an M6. A full-size version is also offered: same voices, about 2.5x slower |
+| Voxtral 4-bit (Mistral) | French, English, Spanish, German, Italian, Portuguese, Dutch, Hindi, Arabic | The default wherever it speaks the language. Natural, about 11x real time on an M6 with 32 GB. A full-size version is also offered: same voices, about half as fast |
 | Kokoro | English, French, Spanish, Italian, Portuguese, Hindi, Japanese, Chinese | Small and fast. The default for Japanese and Chinese |
 | Pocket TTS (Kyutai) | French, English, German, Spanish, Italian, Portuguese | Runs on the CPU, for Macs with little memory |
 | Kyutai TTS 1.6B | French, English | Experimental: not confirmed on a real Mac yet |
@@ -74,8 +74,6 @@ French is the language tested most. English and the others use the same models a
 Pocket TTS and Kyutai TTS install themselves in a separate environment the first time you pick them. Voxtral 4-bit is a 2.5 GB download (8 GB for the full size) and its licence is non-commercial (CC BY-NC 4.0): fine for listening to your own books, not for selling audio.
 
 **Compare models.** The "Compare models" button reads the same one-minute passage with each model and shows, for each, the audio to listen to and its measured speed on your Mac. From the terminal: `book2audio book.epub --compare`.
-
-All models can be picked for either language in the page. Voxtral 4-bit is a 2.5 GB download (8 GB for the full size) and its licence is non-commercial (CC BY-NC 4.0): fine for listening to your own books, not for selling audio.
 
 ## Benchmark
 
@@ -117,7 +115,7 @@ Below 1x, a book takes longer to create than to listen to: a 10 hour French book
 
 The M1 figures were measured one passage at a time. Reading by 4 has not been measured on that Mac: until it is, the estimate there promises no gain.
 
-The page uses these speeds for its estimate under the chapters: the M1 figures on a Mac with 8 GB, the M6 figures above that, for the number of passages the free memory allows. They are counted on the text, 900 characters being one minute, so they can differ a little from the "real time" figures above. Every reading longer than two minutes, and every comparison, measures this Mac and moves its speed halfway towards the new figure, so one slow night does not spoil it (`~/Audiobooks/.reading-speeds.json`). When the book should take more than 10 hours, the page says so and, if no chapter is made yet, offers the best model that would finish it in one night, with its own time. It never switches by itself: the model it recommends reads better.
+The page uses these speeds for its estimate under the chapters: the M1 figures on a Mac with 8 GB, the M6 figures above that, for the number of passages the free memory allows. They are counted on the text, 900 characters being one minute, so they can differ a little from the "real time" figures above. The listening time shown next to them is worked out separately, from what each voice really says in a minute in each language (about 1,040 characters in French with Voxtral, 1,165 with Pocket TTS): it changes when you pick another model or language. Every reading longer than two minutes, and every comparison, measures this Mac and moves its speed halfway towards the new figure, so one slow night does not spoil it (`~/Audiobooks/.reading-speeds.json`). When the book should take more than 10 hours, the page says so and, if no chapter is made yet, offers the best model that would finish it in one night, with its own time. It never switches by itself: the model it recommends reads better.
 
 Run it on your own Mac:
 

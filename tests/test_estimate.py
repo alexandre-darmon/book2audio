@@ -12,10 +12,35 @@ import book2audio as b  # noqa: E402
 
 
 def test_estimate_from_known_speed_before_any_passage():
-    tracker = b.Tracker(27_000, speed=2.0)          # 27,000 characters = 30 min of audio, read at 2x: 15 min
+    tracker = b.Tracker(27_000, speed=2.0)          # 27,000 characters = 30 min at 900 a minute, read at 2x: 15 min
     assert round(tracker.seconds_left()) == 900
     assert tracker.left_text().startswith("about 15 min left")
     assert b.Tracker(27_000).seconds_left() is None   # nothing known: no guess
+
+
+def test_the_listening_time_follows_the_voice_and_the_language():
+    assert b.chars_per_minute("fr", "voxtral-4bit") == b.chars_per_minute("fr-FR", b.MODEL_ALIASES["voxtral-4bit"])
+    assert b.chars_per_minute("fr", "pocket") > b.chars_per_minute("fr", "voxtral-4bit")     # Pocket reads quicker
+    assert b.chars_per_minute("ja", "kokoro") < b.chars_per_minute("fr", "kokoro") / 2       # a character says more there
+    assert b.chars_per_minute("xx") == 900 and b.chars_per_minute("fr", "some/other-model") == b.PACE["fr"]
+
+
+def test_the_reading_speed_shortens_the_book_only_with_kokoro():
+    normal = b.chars_per_minute("fr", "kokoro")
+    assert b.chars_per_minute("fr", b.MODEL_ALIASES["kokoro"], 1.5) == round(1.5 * normal)
+    assert b.chars_per_minute("fr", "kokoro", None) == normal
+    assert b.chars_per_minute("fr", "voxtral-4bit", 1.5) == b.chars_per_minute("fr", "voxtral-4bit")
+
+
+def test_a_real_novel_lasts_what_was_announced():
+    # measured: 1,508,757 characters of French read by Voxtral 4-bit gave 23 h 44 min; 28 h were announced before
+    hours = 1_508_757 / b.chars_per_minute("fr", "voxtral-4bit") / 60
+    assert abs(hours - 23.73) < 0.05 * 23.73
+
+
+def test_the_time_to_create_a_book_does_not_move_with_the_listening_time():
+    # the speeds kept on this Mac are counted at 900 characters a minute: that unit must stay
+    assert b.CHARS_PER_SECOND == 15
 
 
 def test_estimate_moves_to_the_measured_pace():

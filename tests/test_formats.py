@@ -596,6 +596,16 @@ def test_cli_lists_epub_with_selection(tmp_path):
     assert not (tmp_path / "Audiobooks").exists()    # --list writes nothing
 
 
+@pytest.mark.parametrize("model", ["voxtral-4bit", "pocket"])
+def test_cli_list_gives_the_listening_time_of_the_voice(tmp_path, model):
+    path = chapters_epub(tmp_path / "book.epub", n=60)
+    chars = [c.chars for c in b.open_book(path, 500).chapters]
+    pace = b.chars_per_minute("fr", model)
+    out = cli(path, "--list", "--model", model, home=tmp_path).stdout
+    assert f"~{chars[0] / pace:4.0f} min" in out and f"about {sum(chars) / pace / 60:.1f} hours" in out, out
+    assert f"{sum(chars) / pace / 60:.1f}" != f"{sum(chars) / 900 / 60:.1f}"         # long enough to tell them apart
+
+
 def test_cli_lang_and_min_chars(tmp_path):
     path = chapters_epub(tmp_path / "book.epub", n=2)
     result = cli(path, "--list", "--lang", "EN-GB", "--min-chars", "100000", home=tmp_path)

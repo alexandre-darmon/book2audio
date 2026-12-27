@@ -870,6 +870,9 @@ def test_space_needed_counts_the_files_the_raw_audio_and_the_audiobook():
     hour = 15 * 3600                                 # an hour of reading, in characters
     need = b.space_needed(10 * hour, hour, 10 * hour, "m4a", True)
     assert need == 10 * 3600 * 8000 + 3600 * 48000 + 10 * 3600 * 8000 + 200_000_000
+    assert b.space_needed(10 * hour, hour, 10 * hour, "m4a", True, per_minute=1200) == need      # never less than before
+    # a language where one character is a whole syllable: three times the audio, three times the room
+    assert b.space_needed(hour, 0, 0, "m4a", False, per_minute=300) == 3 * 3600 * 8000 + 200_000_000
     assert b.size_text(1_520_000_000) == "1.5 GB" and b.size_text(12_345_678) == "12 MB"
 
 
@@ -1074,6 +1077,27 @@ def test_where_the_time_goes_is_said_and_kept(tmp_path, voices, sandbox):
     for _ in range(25):                              # only the last readings are kept
         b.save_timings("pocket", 1, 1)
     assert len(json.loads(b.TIMINGS_FILE.read_text())["pocket"]) == 20
+
+
+def test_waiting_for_the_encoding_does_not_slow_the_voice_down(tmp_path, voices, sandbox, monkeypatch):
+    # A short chapter after a long one waits for the long one to be encoded: counted as reading, it made the
+    # saved speed two times too low on a real book.
+    book = make_epub(tmp_path / "book.epub", TITLES)
+    real_encode = b.encode
+
+    def slow_encode(*a):
+        time.sleep(1)
+        real_encode(*a)
+
+    def quick_chapter(synth, script, pcm, tracker=None, resume=True, between=None):
+        pcm.write_bytes(b"\0" * 2 * RATE)
+        tracker.add(3000)
+        return 200.0, 200.0, RATE
+    monkeypatch.setattr(b, "encode", slow_encode)
+    monkeypatch.setattr(b, "render_chapter", quick_chapter)
+    b.run_book(book, [1, 2, 3], "fr", make_args(no_m4b=True), tmp_path / "out")
+    assert b.TIMINGS.seconds["wait"] > 1.5                               # it did wait
+    assert json.loads(b.SPEEDS_FILE.read_text()) == {"pocket": 600.0}    # 9,000 characters in less than a second
 
 
 def test_timings_summary():

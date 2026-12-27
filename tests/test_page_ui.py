@@ -845,6 +845,46 @@ def test_a_finished_book_plays_in_the_page(server, tmp_path, monkeypatch):
             browser.close()
 
 
+def test_the_listening_time_follows_the_model_and_the_time_to_create_does_not(server, tmp_path, monkeypatch):
+    import pdf_fixtures
+    sync_api = playwright_api()
+    url = server[0]
+    monkeypatch.setattr(b, "_machine", {"chip": "Apple M6", "memory_gb": 32, "cores": 12, "apple_silicon": True})
+    speeds = tmp_path / "speeds.json"
+    speeds.write_text(json.dumps({"voxtral-4bit x16": 0.01, "voxtral-4bit": 0.01, "pocket": 0.01, "kokoro": 0.01}))
+    monkeypatch.setattr(b, "SPEEDS_FILE", speeds)
+    monkeypatch.setattr(b, "expected_batch", lambda *a, **k: 1)      # the same speed for every model
+    path = tmp_path / "duree.pdf"
+    pdf_fixtures.make(str(path), outline=True, title="Duree")
+    with sync_api.sync_playwright() as p:
+        browser = launch_browser(p)
+        try:
+            page = browser.new_context(locale="en-US").new_page()
+            errors = []
+            page.on("pageerror", lambda e: errors.append(str(e)))
+            page.goto(url)
+            page.wait_for_function("speeds.pocket === 0.01")
+            page.set_input_files("#file", [str(path)])
+            sync_api.expect(page.locator("#title")).to_have_text("Duree", timeout=20000)
+            page.evaluate("book.chapters.forEach(c => c.chars = 90000); countSelected()")     # a longer book than the PDF
+            page.locator("#change").click()
+            page.select_option("#lang", "fr")
+            shown = {}
+            for model in ("voxtral-4bit", "pocket"):
+                page.select_option("#model", model)
+                shown[model] = (page.locator("#chapters .m").first.inner_text(), page.locator("#summary b").inner_text(),
+                                page.locator("#summary").inner_text().split(" About ")[1].split(" to create")[0])
+                minutes = 90000 / b.chars_per_minute("fr", model)
+                assert shown[model][0] == f"{round(minutes)} min"
+                ticked = page.locator("#chapters input:checked").count()
+                assert f"{ticked * minutes / 60:.1f} h of audio" in shown[model][1]
+            assert shown["pocket"][:2] != shown["voxtral-4bit"][:2]
+            assert shown["pocket"][2] == shown["voxtral-4bit"][2] == f"{round(ticked * 100 / 60 / 0.01)} h"
+            assert not errors, errors
+        finally:
+            browser.close()
+
+
 def test_the_offer_of_a_quicker_model_holds_while_a_book_is_read(server, tmp_path, monkeypatch):
     # the page asks for the status every second while a book is read: the offer must not be drawn again each time
     import pdf_fixtures
