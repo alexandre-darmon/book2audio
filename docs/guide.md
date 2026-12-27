@@ -14,7 +14,7 @@ Books are read one after the other, in the order of the list, chapters in order.
 
 The voice model downloads once, the first time you use it. After that, models are loaded from the copy on your Mac in `~/.cache/huggingface`, without contacting Hugging Face.
 
-Audio files go to `~/Audiobooks/<book title>/`, from the page and from the command line alike (`-o` picks another folder).
+Audio files go to `~/Audiobooks/<book title>/`, from the page and from the command line alike (`-o` picks another folder). If another book with the same title is already there (two "Tome 1"), the new one goes to `~/Audiobooks/<book title> - <author>/`, and its audiobook file is named the same way, so neither replaces the other, in iCloud Drive either. A book already started always carries on in its own folder.
 
 While a book is being read, the page shows the percentage done and the time left, and the Mac is kept awake. Keep the lid open and the charger plugged in: nothing can keep a Mac awake with its lid closed. On battery, book2audio reminds you of this when the reading starts.
 

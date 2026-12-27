@@ -3,6 +3,7 @@ import argparse
 import json
 import math
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -1101,3 +1102,107 @@ def test_after_stop_the_chapter_written_meanwhile_is_said_finished(tmp_path, voi
     with pytest.raises(b.Stopped):
         b.run_book(book, [1, 2, 3], "fr", make_args(), tmp_path / "out")
     assert (1, True) in sandbox.chapters
+
+
+# --------------------------------------------------------------------------
+# Two books with the same title: a folder and an audiobook file each
+# --------------------------------------------------------------------------
+def tome(key="a", author="Anne A", chapters=("Premier",)):
+    return b.Book("Tome 1", author, "fr", [b.Chapter(t, ["x"]) for t in chapters], key=key * 16)
+
+
+def mark(folder: Path, key: str) -> None:
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / b.MARKER).write_text(json.dumps({"key": key * 16}))
+
+
+def test_default_out_keeps_the_title_when_free():
+    assert b.default_out(tome()) == Path.home() / "Audiobooks" / "Tome 1"
+
+
+def test_default_out_second_book_same_title_gets_the_author():
+    root = Path.home() / "Audiobooks"
+    mark(root / "Tome 1", "a")
+    assert b.default_out(tome()) == root / "Tome 1"                          # its own folder
+    assert b.default_out(tome("b", "Jeanne Dupont")) == root / "Tome 1 - Jeanne Dupont"
+    mark(root / "Tome 1 - Jeanne Dupont", "b")
+    assert b.default_out(tome("c", "Jeanne Dupont")) == root / "Tome 1 (cccccc)"
+    mark(root / "Tome 1 (cccccc)", "d")                                       # never in practice: a number then
+    assert b.default_out(tome("c", "Jeanne Dupont")) == root / "Tome 1 (cccccc) 2"
+    long = b.Book("T" * 200, "A" * 200, "fr", [], key="e" * 16)
+    names = [b.safe_name(long.title), b.safe_name(f"{b.safe_name(long.title)} - {long.author}")]
+    assert names[0] == names[1]                      # the cut title: the author never makes it in
+    out = b.default_out(long)
+    assert out.name == "T" * 80 and len(out.name) <= 81
+    mark(out, "f")
+    assert b.default_out(long).name == "T" * 70 + " (eeeeee)"
+
+
+def test_default_out_resumes_an_old_page_folder(tmp_path):
+    root = Path.home() / "Audiobooks"
+    first = make_epub(tmp_path / "b.epub", ["Premier"], title="Tome 1", author="Bruno B")
+    (root / "Tome 1").mkdir(parents=True)
+    shutil.copy2(tmp_path / "b.epub", root / "Tome 1" / ".source.epub")      # no mark: made before it existed
+    assert b.default_out(b.open_book(tmp_path / "b.epub", 500)) == root / "Tome 1"
+    other = make_epub(tmp_path / "a.epub", ["Autre"], title="Tome 1", author="Anne A")
+    assert other.key != first.key
+    assert b.default_out(other) == root / "Tome 1 - Anne A"
+
+
+def test_default_out_old_command_line_folder():
+    root = Path.home() / "Audiobooks"
+    (root / "Tome 1").mkdir(parents=True)
+    (root / "Tome 1" / "01 - Premier.m4a").write_bytes(b"x")
+    (root / "Tome 1" / "Tome 1.m4b").write_bytes(b"x")
+    assert b.default_out(tome(chapters=("Premier", "Second"))) == root / "Tome 1"
+    assert b.default_out(tome("b", chapters=("Autre",))) == root / "Tome 1 - Anne A"
+    (root / "Tome 2").mkdir()
+    (root / "Tome 2" / "preview.m4a").write_bytes(b"x")                       # a preview only: free
+    assert b.default_out(b.Book("Tome 2", "Anne A", "fr", [], key="b" * 16)) == root / "Tome 2"
+
+
+def test_default_out_reserved():
+    root = Path.home() / "Audiobooks"
+    assert b.default_out(tome(), {str(root / "Tome 1"): "z" * 16}) == root / "Tome 1 - Anne A"
+    assert b.default_out(tome(), {str(root / "Tome 1"): "a" * 16}) == root / "Tome 1"
+
+
+def test_open_book_sets_the_file_key(tmp_path):
+    make_epub(tmp_path / "book.epub", TITLES[:1])
+    pdf_fixtures.make(str(tmp_path / "book.pdf"), chapters=2)
+    for name in ("book.epub", "book.pdf"):
+        (tmp_path / "copy").mkdir(exist_ok=True)
+        copy = shutil.copy2(tmp_path / name, tmp_path / "copy" / name)
+        key = b.open_book(tmp_path / name, 500).key
+        assert re.fullmatch(r"[0-9a-f]{16}", key) and key == b.file_key(Path(copy))
+
+
+def test_two_books_same_title_two_audiobooks(tmp_path, voices):
+    b.ICLOUD.mkdir(parents=True)
+    books = [make_epub(tmp_path / f"{i}.epub", [f"Chapitre {i}"], title="Tome 1", author=who)
+             for i, who in ((1, "Anne A"), (2, "Bruno B"))]
+    outs = []
+    for book in books:
+        out = b.default_out(book)
+        b.run_book(book, [1], "fr", make_args(iphone=True), out)
+        outs.append(out)
+    assert [o.name for o in outs] == ["Tome 1", "Tome 1 - Bruno B"]
+    assert (outs[0] / "Tome 1.m4b").exists() and (outs[1] / "Tome 1 - Bruno B.m4b").exists()
+    assert sorted(p.name for p in (b.ICLOUD / "Audiobooks").iterdir()) == ["Tome 1 - Bruno B.m4b", "Tome 1.m4b"]
+    for out, book in zip(outs, books):
+        assert json.loads((out / b.MARKER).read_text())["key"] == book.key
+    assert b.default_out(books[0]) == outs[0] and b.default_out(books[1]) == outs[1]     # each goes back to its own
+
+
+def test_run_book_claims_an_unclaimed_folder(tmp_path, voices):
+    book = make_epub(tmp_path / "book.epub", TITLES[:1])
+    out = Path.home() / "Audiobooks" / "Le Livre"
+    out.mkdir(parents=True)
+    b.run_book(book, [1], "fr", make_args(no_m4b=True), out)
+    assert json.loads((out / b.MARKER).read_text())["key"] == book.key
+    other = Path.home() / "Audiobooks" / "Autre"
+    mark(other, "z")
+    b.run_book(book, [1], "fr", make_args(no_m4b=True), other)
+    assert json.loads((other / b.MARKER).read_text())["key"] == "z" * 16     # never rewritten
+    b.run_book(book, [1], "fr", make_args(no_m4b=True), tmp_path / "out")   # a folder chosen with -o stays as it is
+    assert not (tmp_path / "out" / b.MARKER).exists()

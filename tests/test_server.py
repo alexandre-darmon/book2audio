@@ -469,6 +469,25 @@ def test_queue_file_comes_back_after_a_restart(app, tmp_path, monkeypatch):
     assert not thread.is_alive()
 
 
+def test_a_queued_book_resumes_in_the_folder_it_was_given(app, tmp_path, monkeypatch):
+    # queued before folders were chosen by book: its folder is used as saved, never chosen again
+    old = app["home"] / "Audiobooks" / "Vieux nom"
+    old.mkdir(parents=True)
+    (old / ".source.epub").write_bytes(epub_bytes(title="Tome 9"))
+    queue_file = tmp_path / ".queue.json"
+    queue_file.write_text(json.dumps([{"id": "1", "title": "Tome 9", "epub": str(old / ".source.epub"), "out": str(old),
+                                       "chapters": [1], "status": "running", "note": ""}]))
+    given = []
+    monkeypatch.setattr(b, "run_book", lambda book, selection, language, args, out_dir: given.append(out_dir) or [])
+    url, thread, errors = start_on(queue_file, monkeypatch)
+    try:
+        assert not errors, errors
+        wait_until(lambda: call(url, "/status")[1]["queue"][0]["status"] == "done")
+        assert given == [old]
+    finally:
+        stop_server(url, thread, errors)
+
+
 def start_on(queue_file, monkeypatch):
     """A second server on its own queue file; whatever it raises while starting is returned, not lost in its thread."""
     monkeypatch.setattr(b, "REPORT", b.REPORT)              # the second server replaces it: give it back after
@@ -751,3 +770,35 @@ def _up(url):
         return urllib.request.urlopen(url + "/status", timeout=1).status == 200
     except OSError:
         return False
+
+
+# ---- two books with the same title ----
+
+def test_two_books_with_the_same_title_do_not_share_a_folder(app):
+    url = app["url"]
+    clear_queue(url)
+    first = epub_bytes(title="Tome 1", author="Anne A", chapters=("Chapitre 1", "Chapitre 2"))
+    second = epub_bytes(title="Tome 1", author="Bruno B", chapters=("Chapitre 1", "Chapitre 2"), cover=False)
+    a = call(url, "/open", headers={"X-Name": "tome1.epub"}, raw=first)[1]
+    b2 = call(url, "/open", headers={"X-Name": "tome1.epub", "X-Background": "1"}, raw=second)[1]
+    assert a["out"] == "~/Audiobooks/Tome 1" and b2["out"] == "~/Audiobooks/Tome 1 - Bruno B"
+    assert call(url, "/queue/add", {"id": a["id"], "chapters": [1]})[1]["out"] == "~/Audiobooks/Tome 1"
+    assert call(url, "/queue/start")[0] == 200
+    wait_until(lambda: call(url, "/status")[1]["queue"][0]["status"] == "running")
+    # the other "Tome 1" is not the one being read: it is queued beside it, not refused or replaced
+    status, reply = call(url, "/queue/add", {"id": b2["id"], "chapters": [1, 2]})
+    assert status == 200 and reply["out"] == "~/Audiobooks/Tome 1 - Bruno B"
+    queue = call(url, "/status")[1]["queue"]
+    assert len(queue) == 2 and [q["cover"] for q in queue] == [True, False]
+    saved = json.loads(b.QUEUE_FILE.read_text())
+    assert [Path(q["epub"]).read_bytes() for q in saved] == [first, second]
+    idle(url)
+    # a chapter made for the first book is done for it, not for the second
+    (app["home"] / "Audiobooks" / "Tome 1" / "01 - Chapitre 1.m4a").write_bytes(b"x")
+    again = call(url, "/open", headers={"X-Name": "tome1.epub"}, raw=first)[1]
+    other = call(url, "/open", headers={"X-Name": "tome1.epub", "X-Background": "1"}, raw=second)[1]
+    assert again["out"] == "~/Audiobooks/Tome 1" and other["out"] == "~/Audiobooks/Tome 1 - Bruno B"
+    assert [c["done"] for c in again["chapters"]] == [True, False]
+    assert [c["done"] for c in other["chapters"]] == [False, False]
+    call(url, "/discard", {"ids": [again["id"], other["id"]]})
+    clear_queue(url)

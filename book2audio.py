@@ -26,6 +26,7 @@ from __future__ import annotations
 import argparse
 import ctypes
 import errno
+import hashlib
 import json
 import os
 import posixpath
@@ -108,6 +109,7 @@ class Book:
     chapters: list[Chapter]
     cover: bytes = b""          # the cover image found inside the ebook, if any
     cover_ext: str = ""
+    key: str = ""               # a hash of the book file: tells apart two books with the same title
 
 
 BLOCKS = ["p", "div", "h1", "h2", "h3", "h4", "h5", "h6", "li", "blockquote",
@@ -2348,8 +2350,85 @@ def outside_story(chapters: list[Chapter]) -> set[int]:
     return {i + 1 for i, e in enumerate(extra) if e and (i < story[0] or i > story[-1])}
 
 
-def default_out(book: Book) -> Path:
-    return Path.home() / "Audiobooks" / safe_name(book.title)
+def file_key(path: Path) -> str:
+    """A short hash of the file's bytes ("" if it cannot be read). Not hashlib.file_digest: Python 3.11 only."""
+    h = hashlib.sha256()
+    try:
+        with open(path, "rb") as f:
+            for block in iter(lambda: f.read(1 << 20), b""):
+                h.update(block)
+    except OSError:
+        return ""
+    return h.hexdigest()[:16]
+
+
+MARKER = ".book2audio.json"                          # in a book's folder: which book it belongs to (hidden in Finder)
+OLD_CHAPTER = re.compile(r"^\d{2,} - .+\.(m4a|mp3|wav)$")
+
+
+def claim_folder(out: Path, book: Book) -> None:
+    """Mark a folder of ~/Audiobooks as this book's. Never rewrites a mark, and leaves a folder chosen with -o as it is."""
+    if not book.key or out.parent != Path.home() / "Audiobooks" or (out / MARKER).exists():
+        return
+    try:
+        (out / MARKER).write_text(json.dumps({"key": book.key, "title": book.title, "author": book.author}, ensure_ascii=False))
+    except OSError:
+        pass
+
+
+def folder_owner(folder: Path, book: Book) -> bool | None:
+    """True: this book's folder. False: another book's. None: free, or nothing tells (it may be taken)."""
+    if not folder.is_dir():
+        return None
+    try:
+        key = json.loads((folder / MARKER).read_text()).get("key")
+        if book.key and isinstance(key, str):
+            return key == book.key
+    except (OSError, ValueError, AttributeError):
+        pass                                         # no mark, or a damaged one: look at what the folder holds
+    source = next(folder.glob(".source.*"), None)    # made by the page before the mark existed
+    if source is not None:
+        return file_key(source) == book.key
+    # made by the command line before the mark existed: its chapter files are this book's only if their names all are
+    chapters = {p.name for p in folder.iterdir() if OLD_CHAPTER.match(p.name)}
+    if not chapters:
+        return None
+    mine = {chapter_target(folder, n, c, ext).name for n, c in enumerate(book.chapters, 1) for ext in ("m4a", "mp3", "wav")}
+    return chapters <= mine
+
+
+def default_out(book: Book, reserved: dict[str, str] | None = None) -> Path:
+    """~/Audiobooks/<title>, unless another book holds it: then <title> - <author>, then <title> (<hash>).
+    `reserved`: folders already promised to other open books (folder -> their key)."""
+    root = Path.home() / "Audiobooks"
+    base = safe_name(book.title)
+    names = [base]
+    if book.author:
+        names.append(safe_name(f"{base} - {book.author}"))
+    if book.key:
+        names.append(f"{base[:70].strip()} ({book.key[:6]})")
+    names = list(dict.fromkeys(names))               # a title cut at 80 characters may make two names the same
+    for name in names:                               # a folder already holding this book: carry on there
+        if folder_owner(root / name, book) is True:
+            return root / name
+    reserved = reserved or {}
+
+    def free(p: Path) -> bool:
+        return folder_owner(p, book) is None and reserved.get(str(p), book.key) == book.key
+    for name in names:
+        if free(root / name):
+            return root / name
+    n = 2                                            # every name taken: hardly ever happens
+    while not free(root / f"{names[-1]} {n}") and folder_owner(root / f"{names[-1]} {n}", book) is not True:
+        n += 1
+    return root / f"{names[-1]} {n}"
+
+
+def m4b_name(book: Book, out_dir: Path) -> str:
+    """The audiobook is named like its folder ("Tome 1 - Dupont.m4b"), so two books never share a name in iCloud."""
+    base = safe_name(book.title)
+    mine = out_dir.parent == Path.home() / "Audiobooks" and out_dir.name.startswith(base)
+    return (out_dir.name if mine else base) + ".m4b"
 
 
 def chapter_target(out_dir: Path, n: int, chapter: Chapter, fmt: str) -> Path:
@@ -2899,6 +2978,7 @@ def run_book(book: Book, selection: list[int], language: str, args, out_dir: Pat
     """Read the chosen chapters and build the audiobook. Returns notes on what went less well."""
     fmt = pick_format(args.format)
     out_dir.mkdir(parents=True, exist_ok=True)
+    claim_folder(out_dir, book)                      # from now on, another book with this title goes elsewhere
     read_titles = not args.no_titles
     todo = [n for n in selection if not chapter_target(out_dir, n, book.chapters[n - 1], fmt).exists()]
     for n in selection:
@@ -2931,7 +3011,7 @@ def run_book(book: Book, selection: list[int], language: str, args, out_dir: Pat
                 if chapter_target(out_dir, n, c, fmt).exists()]
         if args.no_m4b or fmt != "m4a" or not done:
             return None
-        target = out_dir / f"{safe_name(book.title)}.m4b"
+        target = out_dir / m4b_name(book, out_dir)
         cover = None
         if book.cover:
             cover = out_dir / f"cover{book.cover_ext}"
@@ -3070,6 +3150,7 @@ def open_book(path: Path, min_chars: int) -> Book:
         sys.exit(f"{path.name} is not a readable EPUB file.")
     if not book.chapters:
         sys.exit("No readable text found in this book (DRM-protected, or made of scanned images?).")
+    book.key = file_key(path)                        # of the file as given: its .source copy in the folder has the same
     return book
 
 
@@ -3077,7 +3158,7 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Turn an ebook into one audio file per chapter, with a local voice model.")
     ap.add_argument("book", type=Path, nargs="?", help="EPUB, AZW3, MOBI or PDF file without DRM")
     ap.add_argument("--ui", action="store_true", help="open the simple web page instead of using the command line")
-    ap.add_argument("-o", "--out", type=Path, help="output folder (default: ~/Audiobooks/<book title>)")
+    ap.add_argument("-o", "--out", type=Path, help="output folder (default: ~/Audiobooks/<book title>, or <book title> - <author> if another book has that title)")
     ap.add_argument("--list", action="store_true", help="show the chapters and stop")
     ap.add_argument("--chapters", help='which chapters to read, e.g. "1-3,7" (numbers from --list)')
     ap.add_argument("--preview", action="store_true", help="read only about one minute, to judge the voice")
@@ -4340,7 +4421,8 @@ def serve_ui(args, port: int = 8765, open_browser: bool = True) -> int:
                     path.parent.mkdir(parents=True, exist_ok=True)
                     path.write_bytes(body)
                     book = open_book(path, args.min_chars)
-                    drafts[draft_id] = {"book": book, "out": args.out or default_out(book), "epub": path, "id": draft_id}
+                    others = {str(d["out"]): d["book"].key for d in drafts.values()}   # two tabs "Tome 1": two folders
+                    drafts[draft_id] = {"book": book, "out": args.out or default_out(book, others), "epub": path, "id": draft_id}
                     if not self.headers.get("X-Background"):     # several books dropped: the one shown stays the one shown
                         session.update(drafts[draft_id])
                         state.preview, state.results = "", []
@@ -4434,7 +4516,10 @@ def serve_ui(args, port: int = 8765, open_browser: bool = True) -> int:
                         return self.reply({"error": "Choose a book first."}, 400)
                     book, out, epub = draft["book"], draft["out"], draft["epub"]
                     chapters = sorted(n for n in job.get("chapters", []) if 1 <= n <= len(book.chapters))
+                    if not args.out:                       # chosen again: the command line may have taken that folder meanwhile
+                        out = draft["out"] = default_out(book, {str(d["out"]): d["book"].key for d in drafts.values() if d is not draft})
                     out.mkdir(parents=True, exist_ok=True)
+                    claim_folder(out, book)
                     source = out / (".source" + epub.suffix.lower())   # kept so the queue survives a restart
                     shutil.copy2(epub, source)
                     if book.cover:
@@ -4449,7 +4534,7 @@ def serve_ui(args, port: int = 8765, open_browser: bool = True) -> int:
                         save_queue()
                     if drafts.pop(job.get("id"), None):    # its copy is in the book's folder now
                         shutil.rmtree(epub.parent, ignore_errors=True)
-                    self.reply({"ok": True})
+                    self.reply({"ok": True, "out": str(out).replace(str(Path.home()), "~")})
                 elif self.path == "/queue/order":          # books dragged in the list: the next one read is the first waiting
                     # Only the books not started yet move, among the places they hold: the one being read,
                     # and those finished, stay where they are.

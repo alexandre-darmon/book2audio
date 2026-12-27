@@ -499,6 +499,30 @@ def test_several_books_in_a_browser_in_french(server):
             browser.close()
 
 
+def test_two_books_with_the_same_title_show_two_folders(server, tmp_path):
+    import pdf_fixtures
+    sync_api = playwright_api()
+    url = server[0]
+    books = []
+    for who in ("Anne A", "Bruno B"):
+        path = tmp_path / f"{who[0]}.pdf"
+        pdf_fixtures.make(str(path), outline=True, title="Tome 1", author=who)
+        books.append(str(path))
+    with sync_api.sync_playwright() as p:
+        browser = launch_browser(p)
+        try:
+            page = browser.new_context(locale="fr-FR").new_page()
+            page.goto(url)
+            expect = sync_api.expect
+            page.set_input_files("#file", books)
+            tabs = page.locator("#tabs button")
+            expect(page.locator("#tabs button:not([disabled])")).to_have_count(2, timeout=20000)
+            expect(page.locator("#meta")).to_have_text("Anne A, enregistré dans ~/Audiobooks/Tome 1")
+            tabs.nth(1).click()
+            expect(page.locator("#meta")).to_have_text("Bruno B, enregistré dans ~/Audiobooks/Tome 1 - Bruno B")
+        finally:
+            browser.close()
+
 @needs_node
 def test_night_messages_are_french():
     texts = [b.DISK_FULL, "Not copied to iCloud Drive: it is not enabled on this Mac.",
