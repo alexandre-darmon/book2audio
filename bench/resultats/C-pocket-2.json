@@ -1,0 +1,28 @@
+{
+ "nom": "C-pocket-2",
+ "quand": "2026-12-27 12:01",
+ "charge_avant": 1.9,
+ "modele": "pocket",
+ "texte": "chapitre2",
+ "lecteurs": 2,
+ "nb_passages": 35,
+ "caracteres": 7836,
+ "chargement_s": 7.4,
+ "lecture_s": 60.8,
+ "parole_s": 367.6,
+ "vitesse_parole": 6.04,
+ "lufs": -22.3,
+ "crete_dbfs": -2.4,
+ "duree_s": 381.6,
+ "memoire_pic_go": 4.02,
+ "coeurs_occupes": 2.82,
+ "gpu_moyen_pct": 0,
+ "memoire_libre_min_pct": 60,
+ "swap_ajoute_mo": 0.0,
+ "repos": {
+  "temoin_median_ms": 16.5,
+  "temoin_p95_ms": 18.6
+ },
+ "temoin_median_ms": 11.7,
+ "temoin_p95_ms": 11.7
+}

@@ -1,0 +1,431 @@
+{
+ "nom": "D-kokoro-175",
+ "quand": "2026-12-27 12:17",
+ "charge_avant": 1.8,
+ "modele": "kokoro",
+ "texte": "chapitre2",
+ "max_chars": 175,
+ "encodage": "parallele",
+ "caracteres": 7805,
+ "nb_passages": 66,
+ "sautes": 0,
+ "total_s": 21.2,
+ "lecture_s": 21.0,
+ "vitesse": 22.92,
+ "etapes": {
+  "load": 0.21,
+  "voice": 19.53,
+  "level": 0.06,
+  "write": 0.04,
+  "encode": 1.29,
+  "wait": 1.29,
+  "m4b": 0.07
+ },
+ "lufs": -21.1,
+ "crete_dbfs": -1.6,
+ "duree_s": 481.3,
+ "memoire_pic_go": 3.63,
+ "coeurs_occupes": 0.5,
+ "gpu_moyen_pct": 89,
+ "memoire_libre_min_pct": 66,
+ "swap_ajoute_mo": 0.0,
+ "mlx_pic_go": 1.98,
+ "passages": [
+  {
+   "n": 5,
+   "calcul": 0.427,
+   "audio": 1.05,
+   "texte": "Deux."
+  },
+  {
+   "n": 60,
+   "calcul": 0.154,
+   "audio": 3.65,
+   "texte": "Où passepartout est convaincu qu'il a enfin trouve son ideal"
+  },
+  {
+   "n": 145,
+   "calcul": 0.33,
+   "audio": 8.0,
+   "texte": "«Sur ma foi, se dit Passepartout, un peu ahuri tout d'abord, j'ai connu chez Madame Tussaud des bonshommes aussi vivants que mon nouveau maître!»"
+  },
+  {
+   "n": 164,
+   "calcul": 0.385,
+   "audio": 9.25,
+   "texte": "Il convient de dire ici que les «bonshommes» de Madame Tussaud sont des figures de cire, fort visitées à Londres, et auxquelles il ne manque vraiment que la parole."
+  },
+  {
+   "n": 144,
+   "calcul": 0.353,
+   "audio": 8.525,
+   "texte": "Pendant les quelques instants qu'il venait d'entrevoir Phileas Fogg, Passepartout avait rapidement, mais soigneusement examiné son futur maître."
+  },
+  {
+   "n": 163,
+   "calcul": 0.387,
+   "audio": 9.425,
+   "texte": "C'était un homme qui pouvait avoir quarante ans, de figure noble et belle, haut de taille, que ne déparait pas un léger embonpoint, blond de cheveux et de favoris,"
+  },
+  {
+   "n": 97,
+   "calcul": 0.244,
+   "audio": 5.775,
+   "texte": "front uni sans apparences de rides aux tempes, figure plutôt pâle que colorée, dents magnifiques."
+  },
+  {
+   "n": 170,
+   "calcul": 0.385,
+   "audio": 9.425,
+   "texte": "Il paraissait posséder au plus haut degré ce que les physionomistes appellent «le repos dans l'action», faculté commune à tous ceux qui font plus de besogne que de bruit."
+  },
+  {
+   "n": 162,
+   "calcul": 0.396,
+   "audio": 9.7,
+   "texte": "Calme, flegmatique, l'oeil pur, la paupière immobile, c'était le type achevé de ces Anglais à sang-froid qui se rencontrent assez fréquemment dans le Royaume-Uni,"
+  },
+  {
+   "n": 98,
+   "calcul": 0.252,
+   "audio": 6.025,
+   "texte": "et dont Angelica Kauffmann a merveilleusement rendu sous son pinceau l'attitude un peu académique."
+  },
+  {
+   "n": 139,
+   "calcul": 0.349,
+   "audio": 8.55,
+   "texte": "Vu dans les divers actes de son existence, ce gentleman donnait l'idée d'un être bien équilibré dans toutes ses parties, justement pondéré,"
+  },
+  {
+   "n": 56,
+   "calcul": 0.148,
+   "audio": 3.475,
+   "texte": "aussi parfait qu'un chronomètre de Leroy ou de Earnshaw."
+  },
+  {
+   "n": 157,
+   "calcul": 0.352,
+   "audio": 8.6,
+   "texte": "C'est qu'en effet, Phileas Fogg était l'exactitude personnifiée, ce qui se voyait clairement à «l'expression de ses pieds et de ses mains», car chez l'homme,"
+  },
+  {
+   "n": 96,
+   "calcul": 0.233,
+   "audio": 5.55,
+   "texte": "aussi bien que chez les animaux, les membres eux-mêmes sont des organes expressifs des passions."
+  },
+  {
+   "n": 145,
+   "calcul": 0.332,
+   "audio": 8.1,
+   "texte": "Phileas Fogg était de ces gens mathématiquement exacts, qui, jamais pressés et toujours prêts, sont économes de leurs pas et de leurs mouvements."
+  },
+  {
+   "n": 156,
+   "calcul": 0.373,
+   "audio": 9.05,
+   "texte": "Il ne faisait pas une enjambée de trop, allant toujours par le plus court. Il ne perdait pas un regard au plafond. Il ne se permettait aucun geste superflu."
+  },
+  {
+   "n": 114,
+   "calcul": 0.269,
+   "audio": 6.4,
+   "texte": "On ne l'avait jamais vu ému ni troublé. C'était l'homme le moins hâté du monde, mais il arrivait toujours à temps."
+  },
+  {
+   "n": 97,
+   "calcul": 0.246,
+   "audio": 5.925,
+   "texte": "Toutefois, on comprendra qu'il vécût seul et pour ainsi dire en dehors de toute relation sociale."
+  },
+  {
+   "n": 130,
+   "calcul": 0.288,
+   "audio": 7.0,
+   "texte": "Il savait que dans la vie il faut faire la part des frottements, et comme les frottements retardent, il ne se frottait à personne."
+  },
+  {
+   "n": 156,
+   "calcul": 0.367,
+   "audio": 8.925,
+   "texte": "Quant à Jean, dit Passepartout, un vrai Parisien de Paris, depuis cinq ans qu'il habitait l'Angleterre et y faisait à Londres le métier de valet de chambre,"
+  },
+  {
+   "n": 62,
+   "calcul": 0.167,
+   "audio": 3.925,
+   "texte": "il avait cherché vainement un maître auquel il pût s'attacher."
+  },
+  {
+   "n": 168,
+   "calcul": 0.38,
+   "audio": 9.3,
+   "texte": "Passepartout n'était point un de ces Frontins ou Mascarilles qui, les épaules hautes, le nez au vent, le regard assuré, l'oeil sec, ne sont que d'impudents drôles. Non."
+  },
+  {
+   "n": 156,
+   "calcul": 0.384,
+   "audio": 9.325,
+   "texte": "Passepartout était un brave garçon, de physionomie aimable, aux lèvres un peu saillantes, toujours prêtes à goûter ou à caresser, un être doux et serviable,"
+  },
+  {
+   "n": 82,
+   "calcul": 0.204,
+   "audio": 4.8,
+   "texte": "avec une de ces bonnes têtes rondes que l'on aime à voir sur les épaules d'un ami."
+  },
+  {
+   "n": 156,
+   "calcul": 0.367,
+   "audio": 8.975,
+   "texte": "Il avait les yeux bleus, le teint animé, la figure assez grasse pour qu'il pût lui-même voir les pommettes de ses joues, la poitrine large, la taille forte,"
+  },
+  {
+   "n": 174,
+   "calcul": 0.429,
+   "audio": 10.525,
+   "texte": "une musculature vigoureuse, et il possédait une force herculéenne que les exercices de sa jeunesse avaient admirablement développée. Ses cheveux bruns étaient un peu rageurs."
+  },
+  {
+   "n": 160,
+   "calcul": 0.366,
+   "audio": 8.8,
+   "texte": "Si les sculpteurs de l'Antiquité connaissaient dix-huit façons d'arranger la chevelure de Minerve, Passepartout n'en connaissait qu'une pour disposer la sienne:"
+  },
+  {
+   "n": 44,
+   "calcul": 0.12,
+   "audio": 2.8,
+   "texte": "trois coups de démêloir, et il était coiffé."
+  },
+  {
+   "n": 147,
+   "calcul": 0.392,
+   "audio": 9.7,
+   "texte": "De dire si le caractère expansif de ce garçon s'accorderait avec celui de Phileas Fogg, c'est ce que la prudence la plus élémentaire ne permet pas."
+  },
+  {
+   "n": 113,
+   "calcul": 0.282,
+   "audio": 6.8,
+   "texte": "Passepartout serait-il ce domestique foncièrement exact qu'il fallait à son maître? On ne le verrait qu'à l'user."
+  },
+  {
+   "n": 79,
+   "calcul": 0.209,
+   "audio": 4.95,
+   "texte": "Après avoir eu, on le sait, une jeunesse assez vagabonde, il aspirait au repos."
+  },
+  {
+   "n": 170,
+   "calcul": 0.424,
+   "audio": 10.45,
+   "texte": "Ayant entendu vanter le méthodisme anglais et la froideur proverbiale des gentlemen, il vint chercher fortune en Angleterre. Mais, jusqu'alors, le sort l'avait mal servi."
+  },
+  {
+   "n": 67,
+   "calcul": 0.168,
+   "audio": 3.875,
+   "texte": "Il n'avait pu prendre racine nulle part. Il avait fait dix maisons."
+  },
+  {
+   "n": 128,
+   "calcul": 0.306,
+   "audio": 7.3,
+   "texte": "Dans toutes, on était fantasque, inégal, coureur d'aventures ou coureur de pays,—ce qui ne pouvait plus convenir à Passepartout."
+  },
+  {
+   "n": 133,
+   "calcul": 0.326,
+   "audio": 7.9,
+   "texte": "Son dernier maître, le jeune Lord Longsferry, membre du Parlement, après avoir passé ses nuits dans les «oysters-rooms» d'Hay-Market,"
+  },
+  {
+   "n": 61,
+   "calcul": 0.16,
+   "audio": 3.775,
+   "texte": "rentrait trop souvent au logis sur les épaules des policemen."
+  },
+  {
+   "n": 142,
+   "calcul": 0.342,
+   "audio": 8.275,
+   "texte": "Passepartout, voulant avant tout pouvoir respecter son maître, risqua quelques respectueuses observations qui furent mal reçues, et il rompit."
+  },
+  {
+   "n": 124,
+   "calcul": 0.316,
+   "audio": 7.575,
+   "texte": "Il apprit, sur les entrefaites, que Phileas Fogg, esq. cherchait un domestique. Il prit des renseignements sur ce gentleman."
+  },
+  {
+   "n": 169,
+   "calcul": 0.409,
+   "audio": 9.975,
+   "texte": "Un personnage dont l'existence était si régulière, qui ne découchait pas, qui ne voyageait pas, qui ne s'absentait jamais, pas même un jour, ne pouvait que lui convenir."
+  },
+  {
+   "n": 65,
+   "calcul": 0.173,
+   "audio": 4.075,
+   "texte": "Il se présenta et fut admis dans les circonstances que l'on sait."
+  },
+  {
+   "n": 138,
+   "calcul": 0.325,
+   "audio": 7.875,
+   "texte": "Passepartout—onze heures et demie étant sonnées—se trouvait donc seul dans la maison de Saville-row. Aussitôt il en commença l'inspection."
+  },
+  {
+   "n": 128,
+   "calcul": 0.334,
+   "audio": 8.1,
+   "texte": "Il la parcourut de la cave au grenier. Cette maison propre, rangée, sévère, puritaine, bien organisée pour le service, lui plut."
+  },
+  {
+   "n": 104,
+   "calcul": 0.242,
+   "audio": 5.825,
+   "texte": "Elle lui fit l'effet d'une belle coquille de colimaçon, mais d'une coquille éclairée et chauffée au gaz,"
+  },
+  {
+   "n": 164,
+   "calcul": 0.408,
+   "audio": 9.975,
+   "texte": "car l'hydrogène carburé y suffisait à tous les besoins de lumière et de chaleur. Passepartout trouva sans peine, au second étage, la chambre qui lui était destinée."
+  },
+  {
+   "n": 154,
+   "calcul": 0.381,
+   "audio": 9.25,
+   "texte": "Elle lui convint. Des timbres électriques et des tuyaux acoustiques la mettaient en communication avec les appartements de l'entresol et du premier étage."
+  },
+  {
+   "n": 159,
+   "calcul": 0.369,
+   "audio": 8.95,
+   "texte": "Sur la cheminée, une pendule électrique correspondait avec la pendule de la chambre à coucher de Phileas Fogg, et les deux appareils battaient au même instant,"
+  },
+  {
+   "n": 16,
+   "calcul": 0.078,
+   "audio": 1.775,
+   "texte": "la même seconde."
+  },
+  {
+   "n": 46,
+   "calcul": 0.133,
+   "audio": 3.075,
+   "texte": "«Cela me va, cela me va!» se dit Passepartout."
+  },
+  {
+   "n": 123,
+   "calcul": 0.318,
+   "audio": 7.75,
+   "texte": "Il remarqua aussi, dans sa chambre, une notice affichée au-dessus de la pendule. C'était le programme du service quotidien."
+  },
+  {
+   "n": 127,
+   "calcul": 0.301,
+   "audio": 7.275,
+   "texte": "Il comprenait—depuis huit heures du matin, heure réglementaire à laquelle se levait Phileas Fogg, jusqu'à onze heures et demie,"
+  },
+  {
+   "n": 151,
+   "calcul": 0.353,
+   "audio": 8.525,
+   "texte": "heure à laquelle il quittait sa maison pour aller déjeuner au Reform-Club—tous les détails du service, le thé et les rôties de huit heures vingt-trois,"
+  },
+  {
+   "n": 97,
+   "calcul": 0.232,
+   "audio": 5.475,
+   "texte": "l'eau pour la barbe de neuf heures trente-sept, la coiffure de dix heures moins vingt, et cetera."
+  },
+  {
+   "n": 137,
+   "calcul": 0.334,
+   "audio": 8.075,
+   "texte": "Puis de onze heures et demie du matin à minuit—heure à laquelle se couchait le méthodique gentleman—, tout était noté, prévu, régularisé."
+  },
+  {
+   "n": 104,
+   "calcul": 0.269,
+   "audio": 6.475,
+   "texte": "Passepartout se fit une joie de méditer ce programme et d'en graver les divers articles dans son esprit."
+  },
+  {
+   "n": 92,
+   "calcul": 0.22,
+   "audio": 5.25,
+   "texte": "Quant à la garde-robe de monsieur, elle était fort bien montée et merveilleusement comprise."
+  },
+  {
+   "n": 155,
+   "calcul": 0.375,
+   "audio": 9.05,
+   "texte": "Chaque pantalon, habit ou gilet portait un numéro d'ordre reproduit sur un registre d'entrée et de sortie, indiquant la date à laquelle, suivant la saison,"
+  },
+  {
+   "n": 88,
+   "calcul": 0.22,
+   "audio": 5.275,
+   "texte": "ces vêtements devaient être tour à tour portés. Même réglementation pour les chaussures."
+  },
+  {
+   "n": 154,
+   "calcul": 0.37,
+   "audio": 9.075,
+   "texte": "En somme, dans cette maison de Saville-row qui devait être le temple du désordre à l'époque de l'illustre mais dissipé Sheridan—, ameublement confortable,"
+  },
+  {
+   "n": 28,
+   "calcul": 0.094,
+   "audio": 2.125,
+   "texte": "annonçant une belle aisance."
+  },
+  {
+   "n": 147,
+   "calcul": 0.378,
+   "audio": 9.25,
+   "texte": "Pas de bibliothèque, pas de livres, qui eussent été sans utilité pour Mr. Fogg, puisque le Reform-Club mettait à sa disposition deux bibliothèques,"
+  },
+  {
+   "n": 64,
+   "calcul": 0.159,
+   "audio": 3.725,
+   "texte": "l'une consacrée aux lettres, l'autre au droit et à la politique."
+  },
+  {
+   "n": 159,
+   "calcul": 0.373,
+   "audio": 9.15,
+   "texte": "Dans la chambre à coucher, un coffre-fort de moyenne grandeur, que sa construction défendait aussi bien de l'incendie que du vol. Point d'armes dans la maison,"
+  },
+  {
+   "n": 90,
+   "calcul": 0.224,
+   "audio": 5.375,
+   "texte": "aucun ustensile de chasse ou de guerre. Tout y dénotait les habitudes les plus pacifiques."
+  },
+  {
+   "n": 132,
+   "calcul": 0.339,
+   "audio": 8.225,
+   "texte": "Après avoir examiné cette demeure en détail, Passepartout se frotta les mains, sa large figure s'épanouit, et il répéta joyeusement:"
+  },
+  {
+   "n": 139,
+   "calcul": 0.359,
+   "audio": 8.725,
+   "texte": "«Cela me va! voilà mon affaire! Nous nous entendrons parfaitement, Mr. Fogg et moi! Un homme casanier et régulier! Une véritable mécanique!"
+  },
+  {
+   "n": 55,
+   "calcul": 0.148,
+   "audio": 3.45,
+   "texte": "Eh bien, je ne suis pas fâché de servir une mécanique!»"
+  }
+ ]
+}

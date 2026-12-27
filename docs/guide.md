@@ -79,15 +79,31 @@ All models can be picked for either language in the page. Voxtral 4-bit is a 2.5
 
 ## Benchmark
 
-French, one minute of the same text, measured on a MacBook Pro M6 with 32 GB:
+French, measured on a MacBook Pro M6 with 32 GB: three chapters of a novel (31 minutes of audio), or two minutes for the full-size Voxtral.
 
-| Model | Speed | Characters per second | Runs on | Memory needed | Suits a Mac with |
+| Model | Speed | Passages at a time | Runs on | Memory needed | Suits a Mac with |
 |---|---|---|---|---|---|
-| Voxtral 4-bit | 2.71x real time | 46.5 | GPU | about 3.5 GB | 8 GB if other apps are closed, 16 GB and up |
-| Voxtral, full size | 1.05x | 18.7 | GPU | about 9 GB | 16 GB if other apps are closed, 24 GB and up |
-| Pocket TTS | 5.38x | 104.1 | CPU | about 1.5 GB | 8 GB and up |
+| Voxtral 4-bit | 10.9x real time (2.8x one by one) | 16 | GPU | about 3.5 GB, and up to 1.3 GB for the passages | 8 GB if other apps are closed, 16 GB and up |
+| Voxtral, full size | 5.9x (1x one by one) | 16 | GPU | about 9 GB, and up to 1.3 GB for the passages | 16 GB if other apps are closed, 24 GB and up |
+| Pocket TTS | 5.3x | 1 | CPU | about 1.5 GB | 8 GB and up |
+| Kokoro | 21.7x | 1 | GPU | about 1.5 GB | 8 GB and up |
 
-2x real time means one hour of audio takes half an hour to create. Memory figures are estimates.
+2x real time means one hour of audio takes half an hour to create. "Memory needed" is an estimate.
+
+### Several passages at a time
+
+Voxtral reads up to 16 passages of a chapter together. They are written in the order of the book, and stopping and resuming work as before; a stop loses only the passages read ahead, about a minute of work on the M6, which are read again. The voice, the loudness and the pauses are the same; the intonation of a given sentence can differ, as it does between two readings one by one.
+
+book2audio chooses how many by itself, at the start of each chapter, from the memory that is really available: 16, 8, 4, 2 or one by one, and never more than 4 on a Mac with 8 GB. It is made to stay off the disk, because a Mac that uses its disk as memory becomes many times slower:
+
+- A tenth of the memory (at least 0.8 GB) is always left to macOS and the other apps. A passage that would take from it waits.
+- The memory is checked about once a second. When it runs short, or when macOS starts writing memory to the disk, book2audio reads half as many passages at a time, down to one. If the disk was used, it stays there until the end of the book.
+- When even one passage at a time is too much, it says so: quit other apps, or choose a lighter voice model.
+- The memory the models have finished with is given back at once, instead of being kept in reserve (up to 5 GB before).
+
+This cannot stop macOS from using the disk for other apps.
+
+`--batch 4` sets the number by hand, and `--batch 1` reads one by one, as before. The other models read one passage at a time.
 
 On a MacBook Pro M1 with 8 GB, the smallest Mac it was tried on, book2audio picks the model itself. These are first runs on one short chapter each, model loading included, so longer chapters should do a little better:
 
@@ -99,7 +115,9 @@ On a MacBook Pro M1 with 8 GB, the smallest Mac it was tried on, book2audio pick
 
 Below 1x, a book takes longer to create than to listen to: a 10 hour French book needs 13 to 17 hours on that Mac, so let it run overnight. It can be stopped and resumed. Kyutai TTS is not measured yet.
 
-The page uses these speeds for its estimate under the chapters: the M1 figures on a Mac with 8 GB, the M6 figures above that. Every reading longer than two minutes, and every comparison, measures this Mac and moves its speed halfway towards the new figure, so one slow night does not spoil it (`~/Audiobooks/.speeds.json`). When the book should take more than 10 hours, the page says so and, if no chapter is made yet, offers the best model that would finish it in one night, with its own time. It never switches by itself: the model it recommends reads better.
+The M1 figures were measured one passage at a time. Reading by 4 has not been measured on that Mac: until it is, the estimate there promises no gain.
+
+The page uses these speeds for its estimate under the chapters: the M1 figures on a Mac with 8 GB, the M6 figures above that, for the number of passages the free memory allows. They are counted on the text, 900 characters being one minute, so they can differ a little from the "real time" figures above. Every reading longer than two minutes, and every comparison, measures this Mac and moves its speed halfway towards the new figure, so one slow night does not spoil it (`~/Audiobooks/.reading-speeds.json`). When the book should take more than 10 hours, the page says so and, if no chapter is made yet, offers the best model that would finish it in one night, with its own time. It never switches by itself: the model it recommends reads better.
 
 Run it on your own Mac:
 

@@ -1,0 +1,28 @@
+{
+ "nom": "C-kyutai-3",
+ "quand": "2026-12-27 12:17",
+ "charge_avant": 2.0,
+ "modele": "kyutai",
+ "texte": "chapitre2",
+ "lecteurs": 3,
+ "nb_passages": 6,
+ "caracteres": 779,
+ "chargement_s": 1.1,
+ "lecture_s": 116.3,
+ "parole_s": 46.6,
+ "vitesse_parole": 0.4,
+ "lufs": -20.9,
+ "crete_dbfs": -5.0,
+ "duree_s": 49.6,
+ "memoire_pic_go": 18.93,
+ "coeurs_occupes": 0.24,
+ "gpu_moyen_pct": 94,
+ "memoire_libre_min_pct": 22,
+ "swap_ajoute_mo": -32.0,
+ "repos": {
+  "temoin_median_ms": 16.6,
+  "temoin_p95_ms": 20.2
+ },
+ "temoin_median_ms": 11.3,
+ "temoin_p95_ms": 11.3
+}

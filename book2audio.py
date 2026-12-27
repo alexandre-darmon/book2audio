@@ -1536,6 +1536,9 @@ class Report:
     def compare(self, results: list[dict], running: str) -> None:
         """Called as a model comparison moves on."""
 
+    def check_stop(self) -> None:
+        """Called several times a second while passages are read together. May raise Stopped."""
+
     def voices(self, done: int, total: int, label: str, stem: str, error: str = "") -> None:
         """Called before each voice sample, and when one could not be made."""
         if error:
@@ -1563,6 +1566,7 @@ class Tracker:
         self.total = max(total_chars, 1)
         self.done = 0          # characters finished, including those found on disk
         self.read = 0          # characters read aloud in this run
+        self.ahead = 0         # characters read before their turn, not written yet
         self.t0 = 0.0
         self.speed = speed     # "times real time" measured on this Mac before: an estimate before the first passages
 
@@ -1572,9 +1576,10 @@ class Tracker:
     def skip(self, chars: int) -> None:
         self.done += chars
 
-    def add(self, chars: int) -> None:
+    def add(self, chars: int, ahead: int = 0) -> None:
         self.done += chars
         self.read += chars
+        self.ahead = ahead
 
     @property
     def percent(self) -> int:
@@ -1582,14 +1587,14 @@ class Tracker:
 
     def seconds_left(self) -> float | None:
         """From the speed known for this model at first, then more and more from this run's own pace."""
-        remaining = self.total - self.done
+        remaining, read = max(0, self.total - self.done - self.ahead), self.read + self.ahead
         known = remaining / CHARS_PER_SECOND / self.speed if self.speed else None
-        if not self.t0 or self.read < 400:       # too early to measure
+        if not self.t0 or read < 400:       # too early to measure
             return known
-        measured = max(0.0, remaining * (time.time() - self.t0) / self.read)
+        measured = max(0.0, remaining * (time.time() - self.t0) / read)
         if known is None:
             return measured
-        weight = min(1.0, self.read / 5000)
+        weight = min(1.0, read / 5000)
         return weight * measured + (1 - weight) * known
 
     def left_text(self) -> str:
@@ -1672,6 +1677,26 @@ class Synth:
         REPORT.log(f"Loading {self.model_id} ({', '.join(f'{k}={v}' for k, v in self.kwargs.items())}{library})")
         self.model = load_local_first(self.model_id, load_model)
         self.sample_rate = int(getattr(self.model, "sample_rate", 0) or 24000)
+        self.batch: int | None = None                # --batch: how many passages at a time, None to choose from the memory
+        self.reading_by = 1                          # how many at a time in the last chapter, for its speed
+        self.reading_size = 0                        # how many this Mac allows, while a chapter is read
+        self.new_book()
+        keep_less_memory(self.model_id)
+
+    def new_book(self) -> None:
+        """What was learned about the memory during the last book may not be true any more."""
+        self.batch_limit = MAX_BATCH                 # lowered when this Mac could not follow
+        self.swap_seen: float | None = None          # GB on the disk when the book began
+        self.warned = False
+
+    def passages_at_once(self) -> int:
+        """How many passages to read together now: 1 when the model cannot, or when the memory is short."""
+        if "voxtral" not in self.model_id.lower() or not can_read_together(self.model):
+            return 1
+        if self.batch:
+            return min(self.batch, self.batch_limit)
+        free, _ = memory_now()
+        return min(batch_for(free, machine_info().get("memory_gb", 0)), self.batch_limit)
 
     def set_voice(self, voice: str | None, language: str) -> None:
         """Change the voice. The model stays loaded: only what is passed to it changes."""
@@ -1722,6 +1747,278 @@ class Synth:
             parts.append(np.array(result.audio, dtype=np.float32).reshape(-1))
             self.sample_rate = int(getattr(result, "sample_rate", 0) or self.sample_rate)
         return np.concatenate(parts) if parts else np.zeros(0, dtype=np.float32)
+
+
+# --------------------------------------------------------------------------
+# Several passages at a time
+# --------------------------------------------------------------------------
+# Voxtral spends its time moving its weights through the memory: once they are there, computing one
+# more passage costs little. Measured on an M6: 2.7x real time alone, 6x by 4, 7.2x by 8, 10.2x by 16.
+BATCH_GAIN = {16: 3.6, 8: 2.7, 4: 2.2, 2: 1.3, 1: 1.0}
+FULL_SIZE_GAIN = {16: 6.0, 8: 5.0, 4: 3.5, 2: 2.1, 1: 1.0}    # the full-size Voxtral, slowed even more by its weights
+MAX_BATCH = 16
+PASSAGE_GB = 0.08                # what one more passage takes while it is read: 60 MB measured
+SMALL_MAC_BATCH = 4              # with 8 GB, where it has not been measured: most of the memory gain, little of the risk
+MLX_RESERVE = 256 * 2**20        # what MLX may keep of the memory it has finished with. Without a limit it kept
+#                                  up to 5 GB, enough to push a small Mac to its disk; with it, nothing is slower.
+_mlx_reserve: list = []          # the library's own limit, put back for the models this was not measured with
+
+
+def keep_less_memory(model_id: str) -> None:
+    try:
+        import mlx.core as mx
+        measured = any(name in model_id.lower() for name in ("voxtral", "kokoro"))
+        if measured:
+            before = mx.set_cache_limit(MLX_RESERVE)
+            if not _mlx_reserve:
+                _mlx_reserve.append(before)
+        elif _mlx_reserve:
+            mx.set_cache_limit(_mlx_reserve.pop())
+    except Exception:
+        pass                                         # another version of the library: as before
+
+
+def _sysctl(name: str, size: int) -> bytes | None:
+    data, length = ctypes.create_string_buffer(size), ctypes.c_size_t(size)
+    try:
+        if ctypes.CDLL(None).sysctlbyname(name.encode(), data, ctypes.byref(length), None, ctypes.c_size_t(0)):
+            return None
+    except (AttributeError, OSError):
+        return None
+    return data.raw[: length.value]
+
+
+def memory_now() -> tuple[float | None, float | None]:
+    """(GB of memory available without moving anything to the disk, GB already moved there). None: unknown, not a Mac.
+
+    Available: the free pages, and the copies of files that macOS can drop at once. The other apps' own memory is
+    not: macOS can only compress it, then write it to the disk. (macOS's "memory level" counts it as free.)
+    What is on the disk stays there long after the memory is free again: only its growth says something."""
+    if sys.platform != "darwin":
+        return None, None
+
+    def number(name: str) -> int | None:
+        raw = _sysctl(name, 8)
+        return int.from_bytes(raw, "little") if raw else None
+    free, files, purgeable, page = (number(f"vm.{n}") for n in (
+        "page_free_count", "page_pageable_external_count", "page_purgeable_count", "pagesize"))
+    available = None
+    if None not in (free, files, page):
+        available = (free + files + (purgeable or 0)) * page / 2**30
+    if (number("kern.memorystatus_vm_pressure_level") or 1) > 1:
+        available = 0.0                              # macOS itself says that it is short
+    swap = _sysctl("vm.swapusage", 32)
+    return available, int.from_bytes(swap[16:24], "little") / 2**30 if swap and len(swap) >= 24 else None
+
+
+def batch_for(free_gb: float | None, total_gb: float) -> int:
+    """How many passages fit in the free memory, the model being loaded."""
+    if not free_gb or free_gb < 0 or not total_gb:
+        return 1
+    spare = free_gb - kept_free(total_gb)
+    most = SMALL_MAC_BATCH if total_gb <= 8 else MAX_BATCH
+    return next((n for n in BATCH_GAIN if n <= most and spare >= 0.3 + PASSAGE_GB * n), 1)
+
+
+def kept_free(total_gb: float) -> float:
+    """What is left to macOS and the other apps, in GB."""
+    return max(0.8, 0.1 * total_gb)
+
+
+def can_read_together(model) -> bool:
+    """The parts of mlx-audio that ReadAhead puts together: another version may not have them."""
+    try:
+        from mlx_audio.lm.models.cache import BatchKVCache
+    except ImportError:
+        return False
+    return (all(hasattr(BatchKVCache, x) for x in ("extend", "filter")) and hasattr(model, "audio_codebook_embeddings")
+            and all(hasattr(model, x) for x in ("_encode_text", "_build_input_embeddings", "_codes_to_global_indices",
+                                                "acoustic_transformer", "audio_tokenizer", "language_model")))
+
+
+USING_THE_DISK = ("This Mac is short of memory for this voice and uses its disk instead, which is much slower. "
+                  "Quit the other apps, or choose a lighter voice model such as Pocket TTS.")
+
+
+class ReadAhead:
+    """The passages of a chapter, read several at a time when the voice and the memory allow it.
+
+    They are given back one by one in the order of the book, so what is written, saved and resumed does not
+    change. A passage that goes wrong here is read again on its own, as if it had never been in a group."""
+
+    def __init__(self, synth, texts: list[str]):
+        self.synth, self.texts = synth, texts
+        self.at = 0                                  # the passage asked for
+        self.ready: dict[int, object] = {}           # read before its turn; None: to be read again on its own
+        self.rows: list[dict] = []                   # being read now
+        if hasattr(synth, "passages_at_once"):
+            self._give_back()                        # what MLX keeps from the last chapter is not in use
+        self.size = synth.passages_at_once() if hasattr(synth, "passages_at_once") else 1
+        # From the start of the book, not of the chapter: many small growths are seen too.
+        self.swap = getattr(synth, "swap_seen", None)
+        if self.swap is None:
+            self.swap = memory_now()[1]
+        self.stream = self._read(range(len(texts))) if self.size > 1 and len(texts) > 1 else None
+        if hasattr(synth, "passages_at_once"):
+            # For the speed to be remembered with it: seven passages by 16 are a reading by 4. Kept as it began, even
+            # if the memory runs short on the way: this is what a reading that begins like this one takes here.
+            synth.reading_by = next((n for n in BATCH_GAIN if n <= min(self.size, len(texts))), 1)
+            synth.reading_size = self.size
+        if self.stream:
+            REPORT.log(f"   reading up to {self.size} passages at a time")
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_) -> None:
+        self._stop()
+        if hasattr(self.synth, "passages_at_once"):
+            self.synth.reading_size, self.synth.swap_seen = 0, self.swap
+
+    def say(self):
+        """The next passage, or None if the voice cannot read it."""
+        i = self.at
+        while i not in self.ready and self.stream is not None:
+            try:
+                j, audio = next(self.stream)
+                self.ready[j] = audio
+            except StopIteration:
+                self.stream = None
+            except (Stopped, KeyboardInterrupt, SystemExit):
+                raise
+            except Exception as e:
+                self._fewer(f"{type(e).__name__}: {str(e)[:120]}")
+        audio = self.ready.pop(i, None)
+        self.at += 1
+        if self.size <= 1:
+            self._watch_memory()
+        return audio if audio is not None and len(audio) else say_safely(self.synth, self.texts[i])
+
+    def chars_ahead(self) -> int:
+        """Text already read, or partly read, but not given back yet: without it the pace looks too slow."""
+        begun = sum(min(len(self.texts[r["i"]]), int(len(r["codes"]) * CHARS_PER_FRAME)) for r in self.rows)
+        return begun + sum(len(self.texts[j]) for j, audio in self.ready.items() if audio is not None)
+
+    def _stop(self) -> None:
+        if self.stream is not None:
+            self.stream.close()
+        self.stream, self.rows = None, []
+
+    def _fewer(self, why: str) -> None:
+        """It failed, for lack of memory or because of the library: half as many, then one at a time as before."""
+        self._stop()
+        self.size //= 2
+        self.synth.batch_limit = self.synth.reading_size = max(1, self.size)
+        REPORT.log(f"   {why}. Reading {'up to ' + str(self.size) + ' passages' if self.size > 1 else 'one passage'} at a time.")
+        self._give_back()
+        if self.size > 1:
+            self.stream = self._read([j for j in range(self.at, len(self.texts)) if j not in self.ready])
+
+    def _room(self) -> bool:
+        """One more passage would still leave macOS its share: otherwise it waits for one to finish.
+        The ones just added have not taken their memory yet: MLX computes them with the next frame."""
+        free, _ = memory_now()
+        added = sum(not r["codes"] for r in self.rows)
+        return free is None or free - PASSAGE_GB * (added + 1) >= kept_free(machine_info().get("memory_gb", 0))
+
+    def _watch_memory(self) -> None:
+        """Fewer passages at a time as soon as the memory runs short: before this Mac uses its disk as memory,
+        or at the first sign that it does. The passages begun are finished; no new one takes their place."""
+        free, swap = memory_now()
+        total = machine_info().get("memory_gb", 0)
+        if swap is None or free is None or not hasattr(self.synth, "passages_at_once"):
+            return
+        if self.swap is None or swap < self.swap or len(self.rows) > max(1, self.size):
+            self.swap = swap                         # the last: already fewer, the passages begun before are ending
+        # growth with plenty of memory left is another app's: nothing to do about it here
+        on_disk = swap - self.swap > 0.1 and free < 0.25 * total
+        if self.size <= 1:
+            if on_disk and not self.synth.warned:
+                self.synth.warned = True
+                REPORT.log("   " + USING_THE_DISK)
+        elif (on_disk or free < kept_free(total)) and len(self.rows) <= self.size:   # one step at a time
+            self.size //= 2
+            self.synth.reading_size = self.size
+            if on_disk:                              # not again at the next chapter: until the end of the book
+                self.synth.batch_limit = self.size
+                self.swap = swap
+            self._give_back()
+            REPORT.log("   the memory is getting short: reading "
+                       + (f"up to {self.size} passages" if self.size > 1 else "one passage") + " at a time to stay off the disk")
+
+    @staticmethod
+    def _give_back() -> None:
+        try:
+            import mlx.core as mx
+            mx.clear_cache()
+        except Exception:
+            pass
+
+    def _read(self, order):
+        """Yields (number, audio) as soon as a passage is finished; the next one takes its place at once."""
+        import mlx.core as mx
+        import numpy as np
+        from mlx_audio.lm.models.cache import BatchKVCache
+
+        model, voice = self.synth.model, self.synth.kwargs["voice"]
+        language, head = model.language_model.model.model, model.acoustic_transformer
+        todo, self.rows = list(order), []
+        rows = self.rows
+        cache = hidden = None
+        frames = 0
+        while todo or rows:
+            # not too far ahead of the passage asked for: what is read ahead is lost when the reading is stopped
+            while todo and len(rows) < self.size and todo[0] < self.at + 3 * self.size and (not rows or self._room()):
+                i = todo.pop(0)
+                try:
+                    ids = model._encode_text(self.texts[i], voice)
+                except Exception:                    # nothing to say in it ("<br/>"): left out in its turn, the others go on
+                    yield i, None
+                    continue
+                ids = mx.array(ids)[None, :]
+                new = [BatchKVCache([0]) for _ in language.layers]
+                last = language(ids, cache=new, input_embeddings=model._build_input_embeddings(ids, voice))[:, -1, :]
+                if cache is None:
+                    cache, hidden = new, last
+                else:
+                    for mine, its in zip(cache, new):
+                        mine.extend(its)
+                    hidden = mx.concatenate([hidden, last])
+                rows.append({"i": i, "codes": []})
+            REPORT.check_stop()
+            codes = head.decode_one_frame(hidden)
+            ended = [k for k, code in enumerate(codes[:, 0].tolist()) if code <= 1]
+            # a passage that never ends would hold the others and fill the memory: read again on its own
+            lost = [k for k, r in enumerate(rows) if k not in ended and len(r["codes"]) > 100 + 3 * len(self.texts[r["i"]])]
+            if ended or lost:
+                over = [(rows[k], k in lost) for k in ended + lost]
+                keep = [k for k in range(len(rows)) if k not in ended and k not in lost]
+                rows[:] = [rows[k] for k in keep]
+                if rows:
+                    for mine in cache:
+                        mine.filter(mx.array(keep))
+                    codes = codes[mx.array(keep)]
+                else:
+                    cache = hidden = None
+            for r, code in zip(rows, codes):
+                r["codes"].append(code)
+            if rows:
+                heard = model.audio_codebook_embeddings["embeddings"](model._codes_to_global_indices(codes))
+                hidden = language(mx.full((len(rows), 1), model.config.audio_token_id), cache=cache,
+                                  input_embeddings=heard.sum(axis=1, keepdims=True))[:, -1, :]
+            if ended or lost:
+                for r, bad in over:
+                    audio = None if bad or not r["codes"] else np.array(
+                        model.audio_tokenizer.decode(mx.stack(r["codes"])[None]).squeeze(0), dtype=np.float32)
+                    yield r["i"], audio
+            frames += 1
+            if frames % 10 == 0:
+                self._watch_memory()
+            if frames % 50 == 0:
+                mx.clear_cache()
+
+
+CHARS_PER_FRAME = 1.4            # Voxtral makes 12.5 frames a second and says about 17 characters
 
 
 def build_script(chapter: Chapter, read_title: bool, language: str = "fr", plain: bool = False,
@@ -1897,7 +2194,7 @@ def render_chapter(synth, script: list[tuple[str, float]], pcm: Path, tracker: T
     new_samples = 0
     failed = 0                                       # passages in a row the voice could not read
     before_failing = (start, size)                   # where the run of failures began
-    with open(pcm, "r+b" if start else "wb") as out:
+    with open(pcm, "r+b" if start else "wb") as out, ReadAhead(synth, [text for text, _ in script[start:]]) as voice:
         out.truncate(size)                           # drop a passage that was cut mid-write
         out.seek(size)
         for i, (text, pause) in enumerate(script[start:], start + 1):
@@ -1906,7 +2203,7 @@ def render_chapter(synth, script: list[tuple[str, float]], pcm: Path, tracker: T
             if tracker:
                 tracker.start_clock()
             with TIMINGS.time("voice"):
-                audio = say_safely(synth, text)
+                audio = voice.say()
             rate = synth.sample_rate
             if audio is None:
                 if not failed:
@@ -1940,7 +2237,7 @@ def render_chapter(synth, script: list[tuple[str, float]], pcm: Path, tracker: T
                 tmp.write_text(json.dumps({"key": key, "done": i, "bytes": size, "rate": rate, "levelled": levelled}))
                 tmp.replace(state_file)
             if tracker:
-                tracker.add(len(text))
+                tracker.add(len(text), voice.chars_ahead())
             REPORT.progress(i, len(script), size / 2 / rate / 60, tracker)
     if not rate:
         return 0.0, 0.0, 0
@@ -2392,34 +2689,85 @@ def make_synth(args, language: str):
             pass
         _synth_cache[key] = (worker_synth(model.lower(), language, args.voice) if model.lower() in WORKER_MODELS
                              else Synth(model, language, args.voice, args.speed, args.lang_code))
-    _synth_cache[key].set_voice(args.voice, language)
-    return _synth_cache[key]
+    synth = _synth_cache[key]
+    synth.set_voice(args.voice, language)
+    if hasattr(synth, "passages_at_once"):
+        synth.batch = getattr(args, "batch", None)
+        synth.new_book()
+    return synth
 
 
-# How fast each model reads, in "times real time". The starting values were measured on a
+# How fast each model reads, in "times real time", counted on the text: 900 characters are a minute, as in
+# the estimates that use it. (A voice says a little more than that in a minute, so counting its audio made
+# every estimate too long.) Voxtral's are for one passage at a time. The starting values were measured on a
 # MacBook Pro M6; each real run on this machine replaces them, so estimates become its own.
-DEFAULT_SPEEDS = {"voxtral": 1.05, "voxtral-4bit": 2.7, "pocket": 5.4}
+DEFAULT_SPEEDS = {"voxtral": 1.1, "voxtral-4bit": 3.1, "pocket": 6.8, "kokoro": 24.0}
 # Measured on a MacBook Pro M1 with 8 GB, about 7 times slower for Pocket: an 8 GB Mac starts from
-# these, so that its first estimate is not a night too short. Kokoro has only this measure.
+# these, so that its first estimate is not a night too short.
 SMALL_MAC_SPEEDS = {"pocket": 0.7, "voxtral-4bit": 0.4, "kokoro": 2.4, "voxtral": 0.3}
-SPEEDS_FILE = Path.home() / "Audiobooks" / ".speeds.json"
+SPEEDS_FILE = Path.home() / "Audiobooks" / ".reading-speeds.json"
+OLD_SPEEDS = ".speeds.json"                          # counted on the audio: used until this Mac measures again
 
 
-def load_speeds(machine: dict | None = None) -> dict:
+def saved_speeds(path: Path) -> dict:
+    try:
+        return {k: v for k, v in json.loads(path.read_text()).items() if isinstance(v, (int, float)) and v > 0}
+    except (OSError, ValueError, AttributeError):
+        return {}
+
+
+def load_speeds(machine: dict | None = None, batch: int | None = None) -> dict:
+    """The speed to expect from each model on this Mac now, with as many passages at a time as it would read."""
     machine = machine or machine_info()
     small = 0 < machine.get("memory_gb", 0) <= 8         # memory as a rough sign of an entry-level chip
     base = dict(SMALL_MAC_SPEEDS) if small else {**SMALL_MAC_SPEEDS, **DEFAULT_SPEEDS}
-    try:
-        return {**base, **json.loads(SPEEDS_FILE.read_text())}
-    except (OSError, ValueError):
-        return base
+    known = {**saved_speeds(SPEEDS_FILE.with_name(OLD_SPEEDS)), **saved_speeds(SPEEDS_FILE)}
+    speeds = {**base, **{k: v for k, v in known.items() if " x" not in k}}
+    for model, gain in (("voxtral", FULL_SIZE_GAIN), ("voxtral-4bit", BATCH_GAIN)):
+        n = expected_batch(model, machine, batch)
+        if n > 1 or speed_name(model, 1) not in known:
+            measured = [k for k in gain if k > 1 and speed_name(model, k) in known]
+            if measured:
+                near = min(measured, key=lambda k: abs(k.bit_length() - n.bit_length()))
+                speeds[model] = round(known[speed_name(model, near)] * gain[n] / gain[near], 2)
+            elif n > 1 and not small:                    # on a small Mac the gain is not known: promise nothing
+                speeds[model] = round(speeds[model] * gain[n], 2)
+    return speeds
+
+
+def speed_name(model: str, batch: int) -> str:
+    """A speed is remembered with the number of passages read at a time: "voxtral-4bit x16"."""
+    name = model_name(model) if model_name(model) in MODELS else model
+    return f"{name} x{batch}" if batch > 1 else name
+
+
+_expected: dict = {}                                 # (model, loaded, memory) -> (when, passages at a time)
+
+
+def expected_batch(model: str, machine: dict, batch: int | None = None) -> int:
+    """How many passages at a time this model would read now, loaded or not. Kept a few minutes while it is
+    not reading: the free memory moves all the time, the time announced must not."""
+    loaded = {model_name(key[0]): synth for key, synth in list(_synth_cache.items())}
+    synth = loaded.get(model)
+    if synth is not None and getattr(synth, "reading_size", 0):
+        return synth.reading_size
+    if batch:
+        return batch
+    key = (model, synth is not None, machine.get("memory_gb", 0))
+    when, n = _expected.get(key, (0.0, 0))
+    if not n or time.time() - when > 300:
+        if hasattr(synth, "passages_at_once"):
+            n = synth.passages_at_once()
+        else:                                        # the model loaded now, if any, is dropped before this one loads
+            free, _ = memory_now()
+            free = free and free + sum(MODELS.get(m, {}).get("need", 0) for m in loaded) - MODELS[model]["need"]
+            n = batch_for(free, machine.get("memory_gb", 0))
+        _expected[key] = (time.time(), n)
+    return n
 
 
 def save_speed(model: str, speed: float) -> None:
-    try:
-        known = json.loads(SPEEDS_FILE.read_text())
-    except (OSError, ValueError):
-        known = {}
+    known = saved_speeds(SPEEDS_FILE)
     # halfway from the last measure: one night where the Mac slept does not ruin the estimate
     before = known.get(model)
     known[model] = round((before + speed) / 2 if isinstance(before, (int, float)) and before > 0 else speed, 2)
@@ -3183,7 +3531,8 @@ def run_compare(sample: Chapter, language: str, args, out_dir: Path, models: lis
             row["compute_s"] = round(time.time() - started, 1)
             row["audio_s"] = round(audio_s, 1)
             row["speed"] = round(audio_s / max(row["compute_s"], 0.1), 2)
-            save_speed(model, row["speed"])
+            save_speed(speed_name(model, getattr(synth, "reading_by", 1)),
+                       script_chars(script) / CHARS_PER_SECOND / max(row["compute_s"], 0.1))
             row["chars_s"] = round(script_chars(script) / max(row["compute_s"], 0.1), 1)
             target = out_dir / f"{prefix}-{model}.{fmt}"
             encode(pcm, rate, target, {"title": f"{row['label']}"})
@@ -3406,10 +3755,11 @@ def run_book(book: Book, selection: list[int], language: str, args, out_dir: Pat
     # The percentage is of all the chapters chosen, those already done included, so that it
     # carries on after a pause instead of starting again from 0. The time left counts only what remains.
     already = sum(book.chapters[n - 1].chars for n in selection if n not in todo)
-    tracker = Tracker(sum(script_chars(s) for s in scripts.values()) + already, load_speeds().get(model))
+    tracker = Tracker(sum(script_chars(s) for s in scripts.values()) + already, load_speeds(batch=getattr(args, "batch", None)).get(speed_name(model, 1)))
     tracker.skip(already)
     started = time.time()
     audio_seconds = 0.0
+    paces: dict[int, list[float]] = {}               # passages at a time: [characters read, seconds taken]
     loaded = synth_key(args, language) in _synth_cache
     if todo:
         REPORT.loading(None if loaded else load_times().get(model), tracker, ready=loaded)
@@ -3471,6 +3821,8 @@ def run_book(book: Book, selection: list[int], language: str, args, out_dir: Pat
         try:
             with TIMINGS.time("load"):
                 synth = start_voice(args, language) if todo else None
+            if hasattr(synth, "passages_at_once"):
+                tracker.speed = load_speeds(batch=synth.batch).get(speed_name(model, 1)) or tracker.speed   # the memory left, now known
             reading_from = time.time()
             if todo and not loaded and not DOWNLOADED:
                 save_load_time(model, reading_from - started)    # shown the next time this model loads
@@ -3479,9 +3831,13 @@ def run_book(book: Book, selection: list[int], language: str, args, out_dir: Pat
                 REPORT.log(f"[{n}/{len(book.chapters)}] {chapter.title}")
                 REPORT.chapter(n)
                 pcm = out_dir / f".tmp-{n:02d}.pcm"
+                chapter_from, read_before = time.time(), tracker.read
                 _, seconds, rate = render_chapter(synth, scripts[n], pcm, tracker, between=lambda: finish_pending(wait=False))
                 audio_seconds += seconds
                 finish_pending()
+                pace = paces.setdefault(getattr(synth, "reading_by", 1), [0, 0.0])
+                pace[0] += tracker.read - read_before
+                pace[1] += time.time() - chapter_from
                 pending.append((n, encoder.submit(encode_timed, pcm, rate, chapter_target(out_dir, n, chapter, fmt),
                                                   {"title": chapter.title, "album": book.title, "artist": book.author,
                                                    "track": str(n), "genre": "Audiobook", "date": book.year,
@@ -3505,13 +3861,19 @@ def run_book(book: Book, selection: list[int], language: str, args, out_dir: Pat
             raise
         finally:
             encoder.shutdown(wait=False)             # nothing is left to encode: every job was waited for above
+            for voice in list(_synth_cache.values()):
+                if hasattr(voice, "new_book"):
+                    voice.new_book()                 # a limit of this book must not lengthen the time announced for the next
+            _expected.clear()
 
     elapsed = time.time() - started
     if audio_seconds:
         REPORT.log(f"Done: {fmt_duration(audio_seconds)} of audio in {fmt_duration(elapsed)} ({audio_seconds / max(elapsed, 1):.1f}x real time).")
         if audio_seconds > 120:                      # long enough to be a fair measure of this machine
             # the reading pace alone: the model load is shown, and counted, on its own
-            save_speed(model, audio_seconds / max(time.time() - reading_from, 1))
+            for batch, (chars, seconds) in paces.items():
+                if chars >= 120 * CHARS_PER_SECOND:
+                    save_speed(speed_name(model, batch), chars / CHARS_PER_SECOND / max(seconds, 1))
     notes = [again]
     if SKIPPED:
         notes.append(f"{len(SKIPPED)} passage{'s' if len(SKIPPED) > 1 else ''} the voice could not read "
@@ -3588,6 +3950,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--voice", help="voice name (default: a good voice for the language)")
     ap.add_argument("--speed", type=float, default=1.0, help="reading speed, 1.0 = normal")
     ap.add_argument("--model", help="kokoro, voxtral, voxtral-4bit, pocket, kyutai, or any mlx-audio TTS model id (default: the best one this machine can run)")
+    ap.add_argument("--batch", type=int, choices=sorted(BATCH_GAIN),
+                    help="Voxtral only: how many passages to read at a time (default: chosen from the free memory; 1 = one by one)")
     ap.add_argument("--lang-code", help="advanced: language value passed as is to the model")
     ap.add_argument("--format", choices=["m4a", "mp3", "wav"], default="m4a")
     ap.add_argument("--no-m4b", action="store_true", help="do not build the single audiobook file (.m4b with chapter markers)")
@@ -4834,7 +5198,10 @@ class WebReport(Report):
         if tracker:
             self.percent, self.left, self.left_s = tracker.percent, tracker.left_text(), tracker.seconds_left()
             if tracker.t0 and tracker.read >= 400:
-                self.pace = tracker.read / max(time.time() - tracker.t0, 1.0)
+                self.pace = (tracker.read + tracker.ahead) / max(time.time() - tracker.t0, 1.0)
+        self.check_stop()
+
+    def check_stop(self) -> None:
         if self.stop:
             raise Stopped()
 
@@ -4988,7 +5355,7 @@ def serve_ui(args, port: int = 8765, open_browser: bool = True) -> int:
         after = [book(q) for q in queued if q["status"] == "waiting" or not reading and q["status"] == "error"]
         if not after:
             return None                              # the book being read is the last: its own time is already shown
-        speeds = load_speeds()
+        speeds = load_speeds(batch=getattr(args, "batch", None))
         if reading:
             now_model = model_of(running)
             if not speeds.get(now_model) and state.pace:
@@ -5115,7 +5482,7 @@ def serve_ui(args, port: int = 8765, open_browser: bool = True) -> int:
                             "preview": state.preview, "preview_at": state.preview_at, "queue": view,
                             "compare": state.results, "comparing": state.comparing, "sample_id": state.sample_id,
                             "segments": state.segments if state.running else [], "now": state.now,
-                            "speeds": load_speeds(), "machine": {"chip": machine_info()["chip"], "memory_gb": machine_info()["memory_gb"]},
+                            "speeds": load_speeds(batch=getattr(args, "batch", None)), "machine": {"chip": machine_info()["chip"], "memory_gb": machine_info()["memory_gb"]},
                             "samples": sorted(set(voice_samples()) | set(_published)), "sampling": state.sampling if state.running else "",
                             "sample_errors": state.sample_errors, "my_voices": my_voices(),
                             "boot": boot, "kind": book_kind(), "title": state.title, "book_id": state.book_id if state.kind.startswith("Book") else "",
