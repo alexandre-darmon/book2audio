@@ -1601,6 +1601,23 @@ class Tracker:
         return f"about {fmt_duration(left)} left (done around {time.strftime('%H:%M', time.localtime(time.time() + left))})"
 
 
+def queue_seconds_left(current: float | None, books: list[dict], speeds: dict, loads: dict, loaded: str = "") -> float | None:
+    """The whole queue: the book being read (current), then each waiting book ({"model", "chars"}, in order),
+    with a model load each time the model changes. None when a part is unknown: no end time that is too early."""
+    if current is None:
+        return None
+    total, previous = current, loaded
+    for book in books:
+        speed = speeds.get(book["model"])
+        if book["chars"] is None or not speed or speed <= 0:
+            return None
+        if book["model"] != previous:
+            total += loads.get(book["model"], 0)
+        total += book["chars"] / CHARS_PER_SECOND / speed
+        previous = book["model"]
+    return total
+
+
 REPORT = Report()
 
 
@@ -3955,6 +3972,9 @@ const RULES = [
   [/^(\d+) of (\d+) chapters done$/, (m, a, b) => `${a} chapitres terminés sur ${b}`],
   [/^(\d+)% of this (chapter|passage)$/, (m, p, w) => `${p} % de ce ${w === "chapter" ? "chapitre" : "passage"}`],
   [/^(\d+) books? waiting$/, (m, n) => `${n} livre${n === "1" ? "" : "s"} en attente`],
+  [/^(\d+) books? waiting, about (.+) of reading$/, (m, n, d) => `${n} livre${n === "1" ? "" : "s"} en attente, environ ${d} de lecture`],
+  [/^Whole queue: about (.+) left \(done (tomorrow )?around (.+)\)$/, (m, d, t, c) => `Toute la file : encore environ ${d} (fin ${t ? "demain " : ""}vers ${c})`],
+  [/^Whole queue: about (.+) left \(done in (\d+) days\)$/, (m, d, n) => `Toute la file : encore environ ${d} (fin dans ${n} jours)`],
   [/^Book (\d+) of (\d+)$/, (m, a, b) => `Livre ${a} sur ${b}`],
   [/^Failed: (.*)$/s, (m, why) => `Échec : ${french(why)}`],
   [/^Another voice was used before: (\d+) chapters? moved to the Trash, the book is read again from the start\.$/,
@@ -4315,12 +4335,19 @@ function showQueue(s) {
   const started = s.queue.some(q => q.done > 0 && q.status !== "done");
   $("qstart").textContent = started ? "Resume reading" : "Start reading";
   $("qstart").classList.toggle("hide", s.running || !todo);
-  $("qnote").textContent = s.running ? "" : todo ? `${todo} book${todo > 1 ? "s" : ""} waiting` : hasQueue ? "Everything in the queue has been read." : "";
+  const ql = s.queue_left, note = s.running ? (ql != null ? `Whole queue: about ${hm(ql)} left (done ${until(ql)})` : "")
+    : todo ? `${todo} book${todo > 1 ? "s" : ""} waiting` + (ql != null ? `, about ${hm(ql)} of reading` : "")
+    : hasQueue ? "Everything in the queue has been read." : "";
+  if ($("qnote").dataset.en !== note) { $("qnote").dataset.en = note; $("qnote").textContent = note; }   // not translated again every second
   layout();
 }
 // Same wording as the server's fmt_duration, so one French rule covers both.
 const hm = secs => { const m = Math.max(1, Math.round(secs / 60)); return m < 60 ? `${m} min` : `${Math.floor(m / 60)} h ${String(m % 60).padStart(2, "0")} min`; };
 const clock = secs => { const d = new Date(Date.now() + 1000 * secs); return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`; };
+// A queue easily runs past midnight: "around 03:10" alone would not say which night.
+const until = secs => { const end = new Date(Date.now() + 1000 * secs), day = d => new Date(d.getFullYear(), d.getMonth(), d.getDate());
+  const days = Math.round((day(end) - day(new Date())) / 86400000);
+  return days === 0 ? `around ${clock(secs)}` : days === 1 ? `tomorrow around ${clock(secs)}` : `in ${days} days`; };
 function loadingText(s) {                             // two sentences, each translated on its own
   // counted down in steps of 10 s, so the panel, read aloud as it changes, does not speak every second
   const load = s.load_left, model = s.model_ready ? "Starting the reading..."
@@ -4550,6 +4577,8 @@ class WebReport(Report):
         self.sample_id = ""                   # the tab whose book the preview and the comparison were made from
         self.percent = 0
         self.left = ""
+        self.left_s: float | None = None   # the same, in seconds: for the time of the whole queue
+        self.pace: float | None = None     # characters read per second in this run, for a model with no known speed
         self.load_s: float | None = None   # how long the voice model took to load last time
         self.load_t0 = 0.0                 # when it started loading; 0 when nothing is loading
         self.book_s: float | None = None   # time to read the book once the model is ready
@@ -4580,8 +4609,16 @@ class WebReport(Report):
         return {"load_left": None if self.load_s is None else max(0.0, self.load_s - (time.time() - self.load_t0)),
                 "book_left": self.book_s, "model_ready": self.model_ready}
 
+    def current_seconds_left(self) -> float | None:
+        """Seconds until the book being read is done, the model load included while it loads."""
+        if self.load_t0 and not self.total:
+            wait = self.waiting_for_model()
+            return None if wait["book_left"] is None else (wait["load_left"] or 0) + wait["book_left"]
+        return self.left_s                   # kept between two chapters, when nothing is reported for a moment
+
     def plan(self, chapters: list[dict]) -> None:
         self.load_t0 = 0.0
+        self.left_s = self.pace = None
         self.segments = [{"n": c["n"], "title": c["title"], "w": max(c["chars"], 1), "p": 100 if c["done"] else 0} for c in chapters]
         self.now, self.i, self.total = 0, 0, 0
 
@@ -4618,7 +4655,9 @@ class WebReport(Report):
             if seg["n"] == self.now:
                 seg["p"] = min(99, int(100 * i / n))     # 100 only once the file is written
         if tracker:
-            self.percent, self.left = tracker.percent, tracker.left_text()
+            self.percent, self.left, self.left_s = tracker.percent, tracker.left_text(), tracker.seconds_left()
+            if tracker.t0 and tracker.read >= 400:
+                self.pace = tracker.read / max(time.time() - tracker.t0, 1.0)
         if self.stop:
             raise Stopped()
 
@@ -4670,6 +4709,58 @@ def serve_ui(args, port: int = 8765, open_browser: bool = True) -> int:
     def options(job: dict):
         return argparse.Namespace(**{**vars(args), "model": job.get("model") or args.model, "lang": job.get("lang") or args.lang,
                                      "voice": job.get("voice") or args.voice, "iphone": bool(job.get("iphone"))})
+
+    def sizes_of(book: Book, chapters: list[int]) -> list[int] | None:
+        """The length of each queued chapter, kept with the book: the time of the whole queue needs it before it is opened."""
+        return [book.chapters[n - 1].chars for n in chapters] if all(1 <= n <= len(book.chapters) for n in chapters) else None
+
+    def has_sizes(q: dict) -> bool:
+        return isinstance(q.get("sizes"), list) and len(q["sizes"]) == len(q["chapters"])
+
+    def measure_old_items() -> None:
+        """Books queued by an older version have no sizes: measured once, in the background."""
+        with lock:
+            todo = [(q, list(q["chapters"])) for q in items if q["status"] != "done" and not has_sizes(q)]
+        for q, chapters in todo:
+            try:
+                sizes = sizes_of(open_book(Path(q["epub"]), args.min_chars), chapters)
+                with lock:
+                    if sizes and any(x is q for x in items) and q["chapters"] == chapters and not has_sizes(q):
+                        q["sizes"] = sizes
+                        save_queue()
+            except (Exception, SystemExit):          # a book that cannot be opened now: it just has no estimate
+                pass
+
+    def queue_left(on_disk: dict[str, list[int]]) -> float | None:
+        """Seconds until the whole queue is read, for the page: None when there is nothing to add or a part is unknown."""
+        models: dict[str, str] = {}
+
+        def model_of(q: dict) -> str:                # as options() and run_book choose it
+            lang = (q.get("lang") or args.lang or "en").lower()
+            if not (q.get("model") or args.model) and lang not in models:
+                models[lang] = default_model(lang)
+            return q.get("model") or args.model or models[lang]
+
+        def book(q: dict) -> dict:
+            left = [c for n, c in zip(q["chapters"], q["sizes"]) if n not in on_disk.get(q["id"], ())] if has_sizes(q) else None
+            return {"model": model_of(q), "chars": None if left is None else sum(left)}
+        with lock:
+            queued = [dict(q) for q in items]        # copied: the models are found outside the lock
+        running = next((q for q in queued if q["status"] == "running"), None)
+        reading = state.running and state.kind.startswith("Book") and running is not None
+        if state.running and not reading:
+            return None                              # a preview, a comparison: the queue is not being read
+        after = [book(q) for q in queued if q["status"] == "waiting" or not reading and q["status"] == "error"]
+        if not after:
+            return None                              # the book being read is the last: its own time is already shown
+        speeds = load_speeds()
+        if reading:
+            now_model = model_of(running)
+            if not speeds.get(now_model) and state.pace:
+                speeds[now_model] = state.pace / CHARS_PER_SECOND     # this run's pace, for the books after with this model
+            return queue_seconds_left(state.current_seconds_left(), after, speeds, load_times(), loaded=now_model)
+        loaded = next(iter(list(_synth_cache)), ("",))[0]
+        return queue_seconds_left(0.0, after, speeds, load_times(), loaded=loaded)
 
     def language_for(book: Book, opts) -> str:
         if "kokoro" in (opts.model or "") and (opts.voice or "").startswith("b"):
@@ -4758,14 +4849,16 @@ def serve_ui(args, port: int = 8765, open_browser: bool = True) -> int:
                 if (lang := parse_qs(url.query).get("lang", [""])[0]) in ("fr", "en"):
                     session["ui_lang"] = lang        # the page's language, for the notifications
                 with lock:
+                    # chapters on disk, per book: counted once, for the list and for the time of the whole queue
+                    on_disk = {q["id"]: files_done(Path(q["out"]), q["chapters"], key=q.get("key")) for q in items}
                     view = [{"id": q["id"], "title": q["title"], "status": q["status"], "note": q.get("note", ""),
                              "detail": q.get("detail", ""),
                              "cover": Path(q["out"]).exists() and any(Path(q["out"]).glob("cover.*")),
                              "iphone": bool(q.get("iphone")) and ICLOUD.exists(),
-                             "chapters": len(q["chapters"]), "done": len(files_done(Path(q["out"]), q["chapters"], key=q.get("key")))} for q in items]
+                             "chapters": len(q["chapters"]), "done": len(on_disk[q["id"]])} for q in items]
                 self.reply({"running": state.running, "lines": state.lines[-12:], "i": state.i, "total": state.total,
                             "error": state.error, "percent": state.percent, "left": state.left, "current": state.current,
-                            **(state.waiting_for_model() if state.running else {}),
+                            "queue_left": queue_left(on_disk), **(state.waiting_for_model() if state.running else {}),
                             "preview": state.preview, "preview_at": state.preview_at, "queue": view,
                             "compare": state.results, "comparing": state.comparing, "sample_id": state.sample_id,
                             "segments": state.segments if state.running else [], "now": state.now,
@@ -4937,7 +5030,8 @@ def serve_ui(args, port: int = 8765, open_browser: bool = True) -> int:
                             return self.reply({"error": "This book is being read right now."}, 409)
                         items[:] = [q for q in items if not (q["out"] == str(out) and q["status"] != "done")]
                         items.append({"id": str(int(time.time() * 1000)), "title": book.title, "epub": str(source), "out": str(out),
-                                      "chapters": chapters, "model": job.get("model"), "voice": job.get("voice"), "lang": job.get("lang"),
+                                      "chapters": chapters, "sizes": sizes_of(book, chapters),   # for the time of the whole queue
+                                      "model": job.get("model"), "voice": job.get("voice"), "lang": job.get("lang"),
                                       "key": key, "iphone": bool(job.get("iphone")), "status": "waiting", "note": ""})
                         save_queue()
                     if drafts.pop(job.get("id"), None):    # its copy is in the book's folder now
@@ -5035,6 +5129,7 @@ def serve_ui(args, port: int = 8765, open_browser: bool = True) -> int:
             state.current = f"Book {position} of {len(items)}, {item['title']}"
             state.kind, state.title, state.book_id = f"Book {position} of {len(items)}", item["title"], item["id"]
             state.percent, state.left, state.segments, state.now = 0, "", [], 0
+            state.left_s = state.pace = None
             state.load_t0 = 0.0
             state.log(f"=== {item['title']} ===")
             status, note, detail, opening = "done", "", "", False
@@ -5044,6 +5139,8 @@ def serve_ui(args, port: int = 8765, open_browser: bool = True) -> int:
                 opening = True
                 book = open_book(Path(item["epub"]), args.min_chars)
                 opening = False
+                if not has_sizes(item):              # queued by an older version: the book is open, measuring is free
+                    item["sizes"] = sizes_of(book, item["chapters"])
                 opts = options(item)
                 note = "\n".join(run_book(book, item["chapters"], language_for(book, opts), opts, Path(item["out"])) or [])
             except (Stopped, KeyboardInterrupt):
@@ -5094,6 +5191,7 @@ def serve_ui(args, port: int = 8765, open_browser: bool = True) -> int:
         return 0
     threading.Thread(target=server.serve_forever, daemon=True).start()
     threading.Thread(target=load_published, daemon=True).start()
+    threading.Thread(target=measure_old_items, daemon=True).start()
     print(f"book2audio is running at {url}  (close this window or press Ctrl+C to quit)")
     if open_browser and not restarted:
         webbrowser.open(url)

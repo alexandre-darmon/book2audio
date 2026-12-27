@@ -220,6 +220,9 @@ SCRIPT_TEXTS = [
     "Waiting", "Reading now", "Ready", "Failed", "Start reading", "Resume reading", "Open folder", "Remove",
     "Move up", "Move down", "Drag to change the order. The book being read stays where it is.",
     "1 book waiting", "3 books waiting", "2 of 4 chapters", "Everything in the queue has been read.",
+    "Whole queue: about 5 h 20 min left (done around 23:40)", "Whole queue: about 27 h 10 min left (done tomorrow around 03:10)",
+    "Whole queue: about 60 h 00 min left (done in 3 days)", "1 book waiting, about 45 min of reading",
+    "3 books waiting, about 5 h 20 min of reading",
     "Copied to iCloud Drive. On your iPhone: Files, iCloud Drive, Audiobooks, then open the .m4b file in an audiobook player.",
     "The audiobook is the .m4b file in its folder.",
     # tabs and the drop zone
@@ -292,6 +295,15 @@ def test_numbers_and_spaces_follow_french_use():
     # the spaces around a sentence join it to the one before: they are kept
     assert fr(" Tick at least one chapter.") == " Cochez au moins un chapitre."
     assert fr("  Queue\n") == "  File d'attente\n"
+
+
+@needs_node
+def test_the_time_of_the_whole_queue_is_french():
+    assert fr("Whole queue: about 5 h 20 min left (done tomorrow around 03:10)") == "Toute la file : encore environ 5 h 20 min (fin demain vers 03:10)"
+    assert fr("Whole queue: about 45 min left (done around 23:40)") == "Toute la file : encore environ 45 min (fin vers 23:40)"
+    assert fr("Whole queue: about 60 h 00 min left (done in 3 days)") == "Toute la file : encore environ 60 h 00 min (fin dans 3 jours)"
+    assert fr("1 book waiting, about 45 min of reading") == "1 livre en attente, environ 45 min de lecture"
+    assert fr("3 books waiting, about 5 h 20 min of reading") == "3 livres en attente, environ 5 h 20 min de lecture"
 
 
 @needs_node
@@ -508,6 +520,11 @@ def test_several_books_in_a_browser_in_french(server):
             body = page.locator("main").inner_text()
             for english in ("Waiting", "Reading now", "Move up", "Move down", "Remove", "Open folder", "Add another ebook", "Start reading"):
                 assert english not in body, english
+            # the time of the whole queue: none here while reading (the fake reading tells no time), in French once paused
+            note = page.locator("#qnote").inner_text()
+            assert note == "" or note.startswith("Toute la file"), note
+            urllib.request.urlopen(urllib.request.Request(url + "/stop", data=b"{}", method="POST"), timeout=5)
+            expect(page.locator("#qnote")).to_have_text(re.compile(r"^3 livres en attente, environ \d.* de lecture$"), timeout=10000)
             assert not errors, errors
             assert any(u.endswith("/status?lang=fr") for u in asked)
 

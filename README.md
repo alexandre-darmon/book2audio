@@ -45,6 +45,7 @@ Leave "Also send it to my iPhone (iCloud Drive)" ticked. The audiobook appears i
 - **Speed.** On a MacBook Pro M6 with 32 GB, a French book is created 2.7 times faster than it is listened to. On a MacBook Pro M1 with 8 GB, it takes longer than listening: let it run overnight.
 - **Voices.** Click "Change" to hear each voice and pick another one, or to record your own (experimental).
 - **Interface.** In French when your browser is in French, in English otherwise.
+- **Queue time.** Under the queue, how long the books waiting should take, and when the whole queue should be done.
 - **When a book fails.** The queue says in plain words what went wrong and what to do; the next book starts meanwhile.
 - **Notifications.** On the Mac, one when each book is done, and one at the end of the queue saying how many books are ready and how many failed, in the language of the page or of your Mac.
 - **Licences.** The code is MIT. The default voice model, Voxtral, is for non-commercial use (CC BY-NC 4.0).

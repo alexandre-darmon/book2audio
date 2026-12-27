@@ -6,7 +6,7 @@ The [README](../README.md) is the short version. This page holds the rest.
 
 Copyright pages, tables of contents and the like are left unticked. The page tells you how long the audio is and about how long it will take to create with the chosen model.
 
-Books are read one after the other, in the order of the list, chapters in order. The queue is saved on disk (`~/Audiobooks/.queue.json`) at every change.
+Books are read one after the other, in the order of the list, chapters in order. The queue is saved on disk (`~/Audiobooks/.queue.json`) at every change. Under the list, the queue shows how long the books waiting should take, and while one is read, when the whole queue should be done. It gets more precise as the current book is read. No time is shown for a model whose speed on this Mac is not known yet.
 
 **Several books at once.** Drop or choose several files together: each one gets a tab. Set up the first one and click **Create the audiobook**: the reading starts, and the next tab opens. Each other book joins the queue with its own **Add to the queue** click; **Close** leaves a book out. Your choices on a tab are kept while you look at another one.
 

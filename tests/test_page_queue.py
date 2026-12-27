@@ -109,3 +109,47 @@ def test_tabs_left_behind_are_freed_together(app):
     ids = [call(url, "/open", headers={"X-Name": f"{n}.pdf", "X-Background": "1"}, raw=books[n])[1]["id"] for n in ("Un", "Deux")]
     assert call(url, "/discard", {"ids": ids})[0] == 200          # what the page sends when it is left
     assert all(call(url, "/select", {"id": i})[0] == 404 for i in ids)
+
+
+def test_queue_time_while_a_book_is_read(app, tmp_path, monkeypatch):
+    url, books = app
+    monkeypatch.setattr(b, "SPEEDS_FILE", tmp_path / "speeds.json")
+    monkeypatch.setattr(b, "LOAD_FILE", tmp_path / "load.json")
+    (tmp_path / "speeds.json").write_text(json.dumps({"pocket": 2.0}))
+
+    def run_book(book, selection, language, args, out_dir):     # 10 min left in this book, until it is paused
+        b.REPORT.plan([{"n": n, "title": book.chapters[n - 1].title, "chars": 1000, "done": False} for n in selection])
+        while True:
+            b.REPORT.progress(1, 100, 0.1, b.Tracker(9000, speed=1.0))
+            time.sleep(0.05)
+    monkeypatch.setattr(b, "run_book", run_book)
+
+    def queue_left_while_reading():
+        for _ in range(100):
+            _, s = call(url, "/status")
+            if s["running"] and s["queue_left"] is not None or s["running"] and s["total"]:
+                return s
+            time.sleep(0.05)
+        raise AssertionError("not reading")
+
+    def stop_and_clear():
+        call(url, "/stop")
+        for _ in range(100):
+            if not call(url, "/status")[1]["running"]:
+                break
+            time.sleep(0.05)
+        for q in call(url, "/status")[1]["queue"]:
+            call(url, "/queue/remove", {"id": q["id"]})
+
+    stop_and_clear()
+    _, one = call(url, "/open", headers={"X-Name": "un.pdf"}, raw=books["Un"])
+    _, two = call(url, "/open", headers={"X-Name": "deux.pdf", "X-Background": "1"}, raw=books["Deux"])
+    assert call(url, "/queue/add", {"id": one["id"], "chapters": [1], "model": "pocket", "lang": "fr"})[0] == 200
+    assert call(url, "/queue/start")[0] == 200
+    assert queue_left_while_reading()["queue_left"] is None        # one book: its own time is shown, not the queue's
+    assert call(url, "/queue/add", {"id": two["id"], "chapters": [1, 2], "model": "pocket", "lang": "fr"})[0] == 200
+    second = next(q for q in json.loads(b.QUEUE_FILE.read_text()) if q["title"] == "Deux")
+    own = sum(second["sizes"]) / 15 / 2.0
+    left = queue_left_while_reading()["queue_left"]
+    assert left is not None and abs(left - (600 + own)) < 5        # 10 min for this book, then the next one
+    stop_and_clear()

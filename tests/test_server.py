@@ -993,3 +993,56 @@ def test_queue_count_ignores_chapters_of_another_voice(app, tmp_path, monkeypatc
         assert call(url2, "/status")[1]["queue"][0]["done"] == 1
     finally:
         stop_server(url2, thread, errors)
+
+
+# ---- the time of the whole queue
+
+def queue_book(app, title, chapters, model="pocket"):
+    book = call(app["url"], "/open", headers={"X-Name": f"{title}.epub"}, raw=epub_bytes(title=title))[1]
+    assert call(app["url"], "/queue/add", {"id": book["id"], "chapters": chapters, "model": model, "lang": "fr"})[0] == 200
+    return next(q for q in json.loads(b.QUEUE_FILE.read_text()) if q["title"] == title)
+
+
+def test_queued_book_keeps_its_chapter_sizes(app):
+    clear_queue(app["url"])
+    item = queue_book(app, "Les Tailles", [2, 3])
+    assert item["chapters"] == [2, 3] and len(item["sizes"]) == 2 and all(n > 1000 for n in item["sizes"])
+    clear_queue(app["url"])
+
+
+def test_status_gives_the_time_for_the_waiting_queue(app, monkeypatch):
+    url = app["url"]
+    clear_queue(url)
+    monkeypatch.setattr(b, "_synth_cache", {})                # no model loaded: the first load counts
+    b.SPEEDS_FILE.parent.mkdir(parents=True, exist_ok=True)
+    b.SPEEDS_FILE.write_text(json.dumps({"pocket": 2.0}))
+    b.LOAD_FILE.write_text(json.dumps({"pocket": 7}))
+    try:
+        one, two = queue_book(app, "Premier tome", [1, 2]), queue_book(app, "Second tome", [1, 2, 3])
+        expected = 7 + (sum(one["sizes"]) + sum(two["sizes"])) / 15 / 2.0
+        assert abs(call(url, "/status")[1]["queue_left"] - expected) < 0.01
+        call(url, "/queue/remove", {"id": two["id"]})
+        assert abs(call(url, "/status")[1]["queue_left"] - (7 + sum(one["sizes"]) / 15 / 2.0)) < 0.01
+        queue_book(app, "Sans vitesse", [1], model="kokoro")    # never measured on this Mac: no time rather than a wrong one
+        assert call(url, "/status")[1]["queue_left"] is None
+        clear_queue(url)
+        assert call(url, "/status")[1]["queue_left"] is None
+    finally:
+        b.SPEEDS_FILE.unlink()
+        b.LOAD_FILE.unlink()
+
+
+def test_an_old_queue_file_gets_its_sizes(app, tmp_path, monkeypatch):
+    folder = tmp_path / "Ancien"
+    folder.mkdir()
+    (folder / ".source.epub").write_bytes(epub_bytes(title="Ancien"))
+    queue_file = tmp_path / ".queue.json"
+    queue_file.write_text(json.dumps([{"id": "1", "title": "Ancien", "epub": str(folder / ".source.epub"), "out": str(folder),
+                                       "chapters": [1, 3], "model": "pocket", "lang": "fr", "status": "waiting", "note": ""}]))
+    url, thread, errors = start_on(queue_file, monkeypatch)
+    try:
+        assert not errors, errors
+        wait_until(lambda: call(url, "/status")[1]["queue_left"] is not None)
+        assert len(json.loads(queue_file.read_text())[0]["sizes"]) == 2       # measured once, and kept
+    finally:
+        stop_server(url, thread, errors)
