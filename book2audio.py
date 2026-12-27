@@ -1902,21 +1902,27 @@ class ReadAhead:
 
     def _second_try(self, text: str, audio):
         """Voxtral sometimes invents words, mostly around a very short passage: "Quatre." became nine seconds of
-        made-up speech. Such a passage is read once more, and the shorter reading is kept.
-        Any other passage is given back untouched."""
+        made-up speech. Such a passage is read again SECOND_TRIES times and the reading of middle length is kept: "Trois."
+        goes wrong one time in ten, and the shortest reading is often clipped. Any other passage is given back untouched."""
         if "voxtral" not in str(getattr(self.synth, "model_id", "")).lower() or not too_long(text, audio, self.synth.sample_rate):
             return audio
         self.again += 1
+        others = []
         dice = _dice()
         try:
-            other = self.synth.say(text)
+            for _ in range(SECOND_TRIES):
+                REPORT.check_stop()
+                other = self.synth.say(text)
+                if other is not None and len(other):
+                    others.append(other)
         except (Stopped, KeyboardInterrupt, SystemExit):
             raise
-        except Exception:                            # the first reading is still there
-            return audio
+        except Exception:                            # what was read is still there
+            pass
         finally:
             _dice(dice)                              # the passages after this one are read as if nothing had happened
-        return other if other is not None and 0 < len(other) < len(audio) else audio
+        middle = sorted(others, key=len)[(len(others) - 1) // 2] if others else audio
+        return middle if len(middle) < len(audio) else audio
 
     def chars_ahead(self) -> int:
         """Text already read, or partly read, but not given back yet: without it the pace looks too slow."""
@@ -2040,6 +2046,9 @@ class ReadAhead:
                 self._watch_memory()
             if frames % 50 == 0:
                 mx.clear_cache()
+
+
+SECOND_TRIES = 5                 # too long again: 4% of the titles with one more reading, 0.1% with the middle one of 5
 
 
 def too_long(text: str, audio, rate: int) -> bool:

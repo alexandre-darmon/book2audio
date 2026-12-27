@@ -1,4 +1,4 @@
-"""A passage with invented words is read once more. Any other passage is written exactly as before."""
+"""A passage with invented words is read again, a few times. Any other passage is written exactly as before."""
 import json
 
 import numpy as np
@@ -49,7 +49,7 @@ def test_invented_words_are_read_again_and_nothing_else_changes(tmp_path, journa
     b.render_chapter(synth, short([5, LONG, 7, 4, LONG, 9]), tmp_path / "a.pcm")
     b.render_chapter(good, short([5, 6, 7, 4, 6, 9]), tmp_path / "b.pcm")
     assert (tmp_path / "a.pcm").read_bytes() == (tmp_path / "b.pcm").read_bytes()
-    assert len(synth.alone) == (2 if batch > 1 else 6 + 2)                     # only those two, and only once each
+    assert len(synth.alone) == (0 if batch > 1 else 6) + 2 * b.SECOND_TRIES     # only those two
     assert [line for line in journal if "read again" in line] == [
         "   2 passages came out far too long for the text, with words that are not in it: read again"]
     assert json.loads((tmp_path / "a.json").read_text())["done"] == 6
@@ -66,12 +66,30 @@ def fails(_):
     (lambda n: None, LONG),
     (fails, LONG),
 ])
-def test_only_once_and_the_better_reading_is_kept(tmp_path, journal, second, kept):
+def test_the_better_reading_is_kept(tmp_path, journal, second, kept):
     synth = Rambling(4, second)
     _, seconds, _ = b.render_chapter(synth, short([5, LONG, 7]), tmp_path / "a.pcm")
-    assert synth.alone == [f"2 {LONG}"]
+    assert set(synth.alone) == {f"2 {LONG}"} and len(synth.alone) <= b.SECOND_TRIES
     assert seconds == pytest.approx((5 + kept + 7) * FRAME / 1000 + 3 * 0.01)
     assert not b.SKIPPED and not any("Left out" in line for line in journal)
+
+
+@pytest.mark.parametrize("lengths, kept", [
+    ([5, 100, 6, 3, 90], 6),                          # two still ramble and one is clipped: the middle one is natural
+    ([6, 5, None, 0, 7], 6),                          # what gave nothing does not count
+    ([7, 5, "fails"], 5),                             # with two left, the shorter
+])
+def test_the_reading_of_middle_length_is_kept(tmp_path, lengths, kept):
+    left = list(lengths)
+
+    def second(n):
+        frames = left.pop(0)
+        if frames == "fails":
+            raise RuntimeError("no")
+        return None if frames is None else np.full(frames * FRAME, n / 100, dtype=np.float32)
+    with b.ReadAhead(Rambling(4, second), ["1 5", f"2 {LONG}"]) as voice:
+        voice.say()
+        assert len(voice.say()) == kept * FRAME
 
 
 def test_stop_during_the_second_reading(tmp_path):
