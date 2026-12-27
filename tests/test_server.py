@@ -213,11 +213,14 @@ def test_open_a_pdf(app):
     assert len(book["chapters"]) == 4
     assert [c["n"] for c in book["chapters"]] == [1, 2, 3, 4]
     for c in book["chapters"]:
-        assert {"n", "title", "minutes", "done", "skip"} <= set(c) and c["done"] is False
+        assert {"n", "title", "chars", "done", "skip"} <= set(c) and c["done"] is False
     assert book["out"].startswith("~")                     # the home folder is not spelled out on the page
     assert "languages" in book["catalog"] and "voices" in book["catalog"]
     # the order the page goes through for a faster model: the recommended one is in it
     assert isinstance(book["catalog"]["order"]["fr"], list)
+    # the listening time is worked out on the page, for the model and the language chosen there
+    pace = book["catalog"]["pace"]
+    assert set(pace) == set(b.MODELS) and all(set(p) == set(b.LANGUAGES) and all(p.values()) for p in pace.values())
     assert book["catalog"]["recommended"]["fr"] in book["catalog"]["order"]["fr"]
 
 

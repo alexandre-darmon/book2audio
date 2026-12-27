@@ -1556,7 +1556,21 @@ def fmt_duration(seconds: float) -> str:
     return f"{minutes} min" if minutes < 60 else f"{minutes // 60} h {minutes % 60:02d} min"
 
 
-CHARS_PER_SECOND = 15       # of audio: a voice reads about 900 characters a minute
+CHARS_PER_SECOND = 15       # the unit of the speeds kept on this Mac: 900 characters count as one minute
+# How long a book lasts, on the other hand, depends on the voice: characters it reads in a minute of audio, pauses included.
+# Measured on a whole novel in French (23 h 44 min), and on short texts elsewhere, so within about 10%: two voices of the
+# same language differ as much. "ja" is an estimate, never measured. A language not listed counts 900.
+PACE = {"fr": 1040, "en": 950, "es": 800, "de": 950, "it": 830, "pt": 810, "nl": 960, "hi": 650, "ar": 620, "ja": 300, "zh": 250}
+PACE_OF = {"pocket": {"fr": 1165, "en": 1110, "de": 1090, "es": 850, "it": 910, "pt": 1030},     # where a model differs
+           "kokoro": {"es": 970, "it": 960, "pt": 980}}
+
+
+def chars_per_minute(language: str, model: str = "", speed: float | None = 1.0) -> int:
+    """What a voice reads in a minute of audio. For the listening time only: the time to create a book is
+    counted from the speeds, in their own unit. speed: --speed, which only Kokoro is known to follow."""
+    code = (language or "").lower().split("-")[0]
+    pace = PACE_OF.get(model_name(model), {}).get(code) or PACE.get(code, 60 * CHARS_PER_SECOND)
+    return max(1, round(pace * (speed or 1.0))) if "kokoro" in model.lower() else pace
 
 
 class Tracker:
@@ -3580,10 +3594,12 @@ def size_text(n: float) -> str:
     return f"{n / 1e9:.1f} GB" if n >= 1e9 else f"{max(1, round(n / 1e6))} MB"
 
 
-def space_needed(chars_todo: int, chars_biggest: int, chars_book: int, fmt: str, m4b: bool) -> int:
+def space_needed(chars_todo: int, chars_biggest: int, chars_book: int, fmt: str, m4b: bool,
+                 per_minute: int = 60 * CHARS_PER_SECOND) -> int:
     """Bytes a reading needs on the disk: the chapter files left, the raw audio of the
-    longest chapter while it is read, the audiobook file, and some room to spare."""
-    seconds = lambda chars: chars / CHARS_PER_SECOND
+    longest chapter while it is read, the audiobook file, and some room to spare.
+    per_minute: characters the voice reads in a minute. A quick voice changes nothing: better too much room than too little."""
+    seconds = lambda chars: chars / min(CHARS_PER_SECOND, per_minute / 60)
     need = seconds(chars_todo) * BYTES_PER_SECOND.get(fmt, 48000) + seconds(chars_biggest) * PCM_BYTES_PER_SECOND
     if m4b:
         need += seconds(chars_book) * BYTES_PER_SECOND["m4a"]
@@ -3747,13 +3763,13 @@ def run_book(book: Book, selection: list[int], language: str, args, out_dir: Pat
     scripts = {n: build_script(book.chapters[n - 1], read_titles, language, args.plain) for n in todo}
     REPORT.plan([{"n": n, "title": book.chapters[n - 1].title, "chars": book.chapters[n - 1].chars, "done": n not in todo}
                  for n in selection])
+    model = args.model or default_model(language)
     if todo:
         begun = sum(p.stat().st_size for n in todo if (p := out_dir / f".tmp-{n:02d}.pcm").exists())   # a chapter begun
         check_space(out_dir, space_needed(sum(script_chars(s) for s in scripts.values()), max(map(script_chars, scripts.values())),
                                           sum(book.chapters[n - 1].chars for n in selection),
-                                          fmt, not args.no_m4b and fmt == "m4a") - begun)
+                                          fmt, not args.no_m4b and fmt == "m4a", chars_per_minute(language, model, args.speed)) - begun)
     SKIPPED.clear()
-    model = args.model or default_model(language)
     # The percentage is of all the chapters chosen, those already done included, so that it
     # carries on after a pause instead of starting again from 0. The time left counts only what remains.
     already = sum(book.chapters[n - 1].chars for n in selection if n not in todo)
@@ -3836,10 +3852,10 @@ def run_book(book: Book, selection: list[int], language: str, args, out_dir: Pat
                 chapter_from, read_before = time.time(), tracker.read
                 _, seconds, rate = render_chapter(synth, scripts[n], pcm, tracker, between=lambda: finish_pending(wait=False))
                 audio_seconds += seconds
-                finish_pending()
                 pace = paces.setdefault(getattr(synth, "reading_by", 1), [0, 0.0])
                 pace[0] += tracker.read - read_before
-                pace[1] += time.time() - chapter_from
+                pace[1] += time.time() - chapter_from    # before waiting for the last chapter's encoding: not the voice's time
+                finish_pending()
                 pending.append((n, encoder.submit(encode_timed, pcm, rate, chapter_target(out_dir, n, chapter, fmt),
                                                   {"title": chapter.title, "album": book.title, "artist": book.author,
                                                    "track": str(n), "genre": "Audiobook", "date": book.year,
@@ -3994,10 +4010,11 @@ def main(argv: list[str] | None = None) -> int:
     print(f"{book.title}" + (f", {book.author}" if book.author else "") + f"  [{language}]")
     if book.series:
         print(f"Series: {book.series}" + (f", volume {book.volume}" if book.volume else ""))
+    pace = chars_per_minute(language, args.model or default_model(language), args.speed)
     for n, c in enumerate(book.chapters, 1):
         mark = " " if n in selection else "-"
-        print(f" {mark}{n:3d}. {c.title[:70]:70s} ~{c.chars / 900:4.0f} min")   # ~900 characters per minute read aloud
-    print(f"Selected: {len(selection)} chapters, about {total_chars / 900 / 60:.1f} hours of audio.")
+        print(f" {mark}{n:3d}. {c.title[:70]:70s} ~{c.chars / pace:4.0f} min")
+    print(f"Selected: {len(selection)} chapters, about {total_chars / pace / 60:.1f} hours of audio.")
     if args.list:
         return 0
     if not selection:
@@ -4643,9 +4660,12 @@ function fillModels() {                                // only the models that s
 }
 function countSelected() {
   const boxes = [...document.querySelectorAll("#chapters input:checked")];
-  const hours = boxes.reduce((s, b) => s + book.chapters[b.value - 1].minutes, 0) / 60, speed = speeds[$("model").value];
+  // Two different times: how long the audio lasts depends on the voice; the speeds are counted on the text, 900 characters a minute.
+  const pace = (book.catalog.pace[$("model").value] || {})[$("lang").value] || 900, speed = speeds[$("model").value];
+  const chars = boxes.reduce((s, b) => s + book.chapters[b.value - 1].chars, 0), hours = chars / 900 / 60;
+  document.querySelectorAll("#chapters .m").forEach((m, k) => { m.textContent = `${Math.round(book.chapters[k].chars / pace)} min`; });
   $("summary").innerHTML = "";
-  const b = document.createElement("b"); b.textContent = `${boxes.length} chapter${boxes.length === 1 ? "" : "s"}, ${dur(hours)} of audio.`;
+  const b = document.createElement("b"); b.textContent = `${boxes.length} chapter${boxes.length === 1 ? "" : "s"}, ${dur(chars / pace / 60)} of audio.`;
   $("summary").append(b, boxes.length ? (speed ? ` About ${dur(hours / speed)} to create on this Mac with this model.` : " Its speed on this Mac is not known yet: run a comparison to measure it.") : " Tick at least one chapter.");
   if (boxes.length && speed && hours / speed > NIGHT_HOURS) nightTooShort(hours);
   $("add").disabled = !boxes.length;
@@ -4696,7 +4716,7 @@ function showBook(b) {
   $("chapters").innerHTML = "";
   b.chapters.forEach(c => {
     const row = document.createElement("label"); row.className = "ch" + (c.done ? " done" : c.skip ? " skip" : ""); row.dataset.state = c.done ? "done" : c.skip ? "skip" : "";
-    row.innerHTML = `<input type="checkbox" value="${c.n}" ${c.done || c.skip ? "" : "checked"}><span class="n">${c.n}</span><span class="t"></span><span class="m">${c.minutes} min</span>`;
+    row.innerHTML = `<input type="checkbox" value="${c.n}" ${c.done || c.skip ? "" : "checked"}><span class="n">${c.n}</span><span class="t"></span><span class="m"></span>`;
     row.querySelector(".t").textContent = c.title;
     if (c.done || c.skip) { const k = document.createElement("span"); k.className = "tagk"; k.textContent = c.done ? "done" : "front matter"; row.querySelector(".t").append(k); }
     $("chapters").append(row);
@@ -5380,6 +5400,8 @@ def serve_ui(args, port: int = 8765, open_browser: bool = True) -> int:
                 "recommended": {code: r["recommended"] for code, r in picks.items()},
                 # best first: the page offers the first model fast enough for one night
                 "order": {code: r["order"] for code, r in picks.items()},
+                # the listening time: characters read in a minute of audio, by model and language
+                "pace": {m: {code: chars_per_minute(code, m, args.speed) for code in LANGUAGES} for m in MODELS},
                 "icloud": ICLOUD.exists(),             # no iCloud Drive on this Mac: the page does not offer the copy
                 "voices": {m: {code: [{"id": v, "name": name, "note": note, "stem": voice_stem(m, code, v)} for v, name, note in rows]
                                for code, rows in by_lang.items()} for m, by_lang in VOICE_CATALOG.items()}}
@@ -5577,7 +5599,7 @@ def serve_ui(args, port: int = 8765, open_browser: bool = True) -> int:
                     self.reply({"id": draft_id, "title": book.title, "author": book.author, "language": (args.lang or book.language or "en").lower(),
                                 "out": str(drafts[draft_id]["out"]).replace(str(Path.home()), "~"),
                                 "catalog": catalog(), "cover": bool(book.cover), "series": book.series, "volume": book.volume,
-                                "chapters": [{"n": n, "title": c.title, "minutes": round(c.chars / 900), "done": n in done,
+                                "chapters": [{"n": n, "title": c.title, "chars": c.chars, "done": n in done,
                                               "made": made.get(n), "skip": n in extra}
                                              for n, c in enumerate(book.chapters, 1)]})
                 elif self.path == "/compare":
