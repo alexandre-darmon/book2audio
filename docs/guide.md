@@ -18,6 +18,8 @@ Audio files go to `~/Audiobooks/<book title>/`, from the page and from the comma
 
 While a book is being read, the page shows the percentage done and the time left, and the Mac is kept awake. Keep the lid open and the charger plugged in: nothing can keep a Mac awake with its lid closed. On battery, book2audio reminds you of this when the reading starts.
 
+A finished chapter is turned into its audio file while the voice already reads the next one, so the voice never waits. At the end of each book, the log says where the time went (loading the voice, the voice itself, levelling, writing, encoding, the audiobook file), and the last readings' measures are kept in `~/Audiobooks/.timings.json`, by model: they show what is worth speeding up on this Mac.
+
 **Pause** stops after the current passage. You can pause at any time, and a crash or a reboot loses nothing: the queue is kept, and the position inside the current chapter is saved after every passage.
 
 If the reading is cut by something else (a crash, a power cut, a restart of the Mac), it carries on by itself where it stopped: at the next login, book2audio starts again in the background, without opening the page, as long as books are waiting. This login item is removed when the queue is finished, or when you press Pause or quit. If you open book2audio yourself after a crash, the reading also carries on at once.

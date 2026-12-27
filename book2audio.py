@@ -362,7 +362,18 @@ def _html_to_paragraphs(html: bytes, anchors: list[str] = ()) -> tuple[str | Non
         for br in heading.find_all("br"):            # "Chapitre 1<br/>Le départ": two lines of the title
             br.replace_with("\n\n")
     heading = body.find(["h1", "h2", "h3"])
-    heading_text = _title_lines(re.split(r"\n\s*\n", re.sub(f"{SPLIT}\\d+{SPLIT}", "", heading.get_text(" ")))) if heading else None
+    heading_text = _title_lines(re.split(r"\n\s*\n", re.sub(f"{SPLIT}\\d+{SPLIT}", "", _heading_words(heading)))) if heading else None
+    # A heading that is only a number, below a chapter's full title ("1", "2"... between the scenes
+    # of "Chapitre 3. Le départ"), marks a new scene: a pause, not "Un", "Deux" read aloud. Under a
+    # bare "Chapitre" or "Livre I", or at the title's own level, the number is the chapter's: it stays.
+    level = int(heading.name[1]) if heading else 0
+    lines = [l for l in re.split(r"\n\s*\n", _heading_words(heading)) if re.search(r"\w", l)] if heading else []
+    bare = len(lines) < 2 and (not lines or _label_line(lines[0].strip()) or re.match(rf"\s*(?:{_PARTS})\b", lines[0], re.I))
+    if heading is not None and not bare:
+        for tag in heading.find_all_next(["h1", "h2", "h3", "h4", "h5", "h6"]):
+            if int(tag.name[1]) > level and re.fullmatch(r"\s*\d{1,3}\s*\.?\s*", tag.get_text()) \
+                    and not tag.find(attrs={"id": lambda v: v in anchors}) and tag.get("id") not in anchors:
+                tag.replace_with(f"\n\n{SCENE_BREAK}\n\n")
     for br in body.find_all("br"):
         br.replace_with("\n")
     for tag in body.find_all(BLOCKS):
@@ -370,6 +381,18 @@ def _html_to_paragraphs(html: bytes, anchors: list[str] = ()) -> tuple[str | Non
         tag.append("\n\n")
     paragraphs = [_clean(p) for p in re.split(r"\n\s*\n", body.get_text())]
     return heading_text or None, [p for p in paragraphs if p]
+
+
+def _heading_words(heading) -> str:
+    """A heading's text. Pieces set apart by the book's styling are kept apart ("1" "Le départ"),
+    except a drop cap: "<span>L</span><span>e</span> départ" is "Le départ"."""
+    out = ""
+    for piece in heading.find_all(string=True):
+        if out[-1:].isupper() and (len(out) == 1 or not out[-2].isalnum()) and piece[:1].islower():
+            out += piece                             # the big first letter, then the rest of its word
+        else:
+            out += " " + piece if out and not out[-1:].isspace() and not piece[:1].isspace() else piece
+    return out
 
 
 def _title_lines(lines: list[str]) -> str:
@@ -390,6 +413,9 @@ def _label_line(line: str) -> bool:
     return len(line) <= 40 and not re.search(r"[!?…»”]$", line) and (
         bool(re.search(r"\d", line)) or roman(line.strip(" .")) is not None
         or bool(re.search(rf"\b(?:{_PARTS})\b", line, re.I)) or line.isupper())
+
+
+_OPENERS = r"prologue|épilogue|epilogue|interlude|prélude|prelude|préface|preface|postface|introduction|avant-propos|foreword|afterword"
 
 
 def _strip_title(title: str, paragraphs: list[str]) -> tuple[str, list[str]]:
@@ -423,6 +449,11 @@ def _strip_title(title: str, paragraphs: list[str]) -> tuple[str, list[str]]:
                     return _title_lines([*before, title]), paragraphs[j + k:]
                 if not before or all(re.match(r"\s*[«“\"]", l) or not re.search(r"[.!?…]$", l) for l in before) \
                         and any(re.match(r"\s*[«“\"]", l) for l in before):
+                    first_line, last_line = part[0].strip(), part[-1].strip(" .")
+                    if k > 1 and not re.search(r"[.:;!?—–]", title) and roman(last_line) is None and not last_line.isdigit() \
+                            and (re.fullmatch(_OPENERS, first_line, re.I) or re.match(rf"(?:{_PARTS})\b", first_line, re.I)
+                                 or re.search(r"\d", first_line) or roman(first_line.strip(" .")) is not None):
+                        title = _title_lines(part)   # "Prologue Le maître..." in the contents: the heading's lines are clearer
                     return title, paragraphs[:j] + paragraphs[j + k:]   # an epigraph above the heading stays
                 return title, paragraphs
     if lines and re.fullmatch(r"[\dIVXLC]{1,6}\.?", lines[0].strip()) and _words(lines[0]) in wanted.split():
@@ -516,8 +547,7 @@ def read_epub(path: Path, min_chars: int = 500) -> Book:
                 cover = b""
         labels = _toc_labels(z, manifest, base)
 
-        chapters: list[Chapter] = []
-        carried = ""                                 # a title with no text of its own ("Première partie"), said with the next one
+        parsed = []                                  # each file of the book, in reading order
         for ref in opf.findall(".//{*}spine/{*}itemref"):
             item = by_id.get(ref.get("idref"))
             if not item or "html" not in item.get("media-type", ""):
@@ -531,6 +561,18 @@ def read_epub(path: Path, min_chars: int = 500) -> Book:
                 heading, paragraphs = _html_to_paragraphs(z.read(doc), [a for a, _ in inside])
             except KeyError:
                 continue
+            parsed.append((entries, inside, heading, paragraphs))
+        # A table of contents that lists only a few of the chapters ("Prologue" alone, and the book
+        # has forty files that each open on their own heading): those headings are the chapters.
+        def chapter_heading(heading: str | None) -> bool:
+            return bool(heading) and not re.fullmatch(r"\s*(?:\d{1,3}|[IVXL]{1,6})\s*\.?\s*", heading)
+
+        headed = sum(1 for entries, _, heading, _ in parsed if chapter_heading(heading) and not entries)
+        sparse = bool(labels) and sum(1 for entries, *_ in parsed if entries) <= 2 and headed >= 3
+
+        chapters: list[Chapter] = []
+        carried = ""                                 # a title with no text of its own ("Première partie"), said with the next one
+        for entries, inside, heading, paragraphs in parsed:
             whole = next((label for a, label in entries if not a), None)
             marks = {int(p.strip(SPLIT)) for p in paragraphs if p.startswith(SPLIT) and p.endswith(SPLIT)}
             if inside and not whole and 0 not in marks:
@@ -561,7 +603,9 @@ def read_epub(path: Path, min_chars: int = 500) -> Book:
                     # A file missing from the table of contents is the continuation of the previous
                     # chapter (publishers often split long chapters), unless that one is a page
                     # outside the story or only a title is waiting for its text.
-                    if labels and chapters and not carried and not FRONT_MATTER.match(_title_key(chapters[-1].title)):
+                    if labels and chapters and not carried and not FRONT_MATTER.match(_title_key(chapters[-1].title)) \
+                            and not (sparse and i == 0 and chapter_heading(heading)
+                                     and _words(heading).startswith(_words(text[0]) or "-")):   # the file opens on it
                         chapters[-1].paragraphs += text
                         continue
                 title = label or (heading if i == 0 and not inside else None)
@@ -1329,6 +1373,41 @@ class Stopped(Exception):
     pass
 
 
+class Timings:
+    """Where the time of a reading goes: loading the voice, the voice itself, levelling, writing,
+    encoding... Measured on every reading, so that what to speed up is known instead of guessed."""
+
+    STEPS = {"load": "loading the voice", "voice": "voice", "level": "levelling", "write": "writing",
+             "encode": "encoding", "wait": "waiting for encoding", "m4b": "audiobook file"}
+
+    def __init__(self):
+        self.seconds: dict[str, float] = {}
+
+    def add(self, step: str, seconds: float) -> None:
+        self.seconds[step] = self.seconds.get(step, 0.0) + seconds
+
+    @contextmanager
+    def time(self, step: str):
+        t0 = time.perf_counter()
+        try:
+            yield
+        finally:
+            self.add(step, time.perf_counter() - t0)
+
+    def summary(self, total: float) -> str:
+        parts = []
+        for step, name in self.STEPS.items():
+            if self.seconds.get(step, 0) >= 0.5:
+                share = f" ({100 * self.seconds[step] / total:.0f}%)" if total > 0 and step != "encode" else ""
+                parts.append(f"{name} {fmt_seconds(self.seconds[step])}{share}")
+        if "encode" in self.seconds:
+            parts.append("encoding runs while the next chapter is read")
+        return "Where the time went: " + ", ".join(parts) + "." if parts else ""
+
+
+TIMINGS = Timings()
+
+
 class VoiceHung(RuntimeError):
     """The voice stopped answering: it was stopped, and is started again at the next passage."""
 
@@ -1671,7 +1750,8 @@ def say_safely(synth, text: str):
     return None
 
 
-def render_chapter(synth, script: list[tuple[str, float]], pcm: Path, tracker: Tracker | None = None, resume: bool = True):
+def render_chapter(synth, script: list[tuple[str, float]], pcm: Path, tracker: Tracker | None = None, resume: bool = True,
+                   between=None):
     """Read one chapter into a raw audio file, passage by passage.
 
     After every passage the position is saved next to the audio, so an
@@ -1702,9 +1782,12 @@ def render_chapter(synth, script: list[tuple[str, float]], pcm: Path, tracker: T
         out.truncate(size)                           # drop a passage that was cut mid-write
         out.seek(size)
         for i, (text, pause) in enumerate(script[start:], start + 1):
+            if between:
+                between()                            # the chapter before, written meanwhile: said, or its error raised
             if tracker:
                 tracker.start_clock()
-            audio = say_safely(synth, text)
+            with TIMINGS.time("voice"):
+                audio = say_safely(synth, text)
             rate = synth.sample_rate
             if audio is None:
                 if not failed:
@@ -1726,15 +1809,17 @@ def render_chapter(synth, script: list[tuple[str, float]], pcm: Path, tracker: T
             else:
                 failed = 0
             if levelled and len(audio):
-                audio = level(audio, rate)
-            data = np.concatenate([np.clip(audio, -1.0, 1.0), np.zeros(int(pause * rate), dtype=np.float32)])
-            out.write((data * 32767).astype("<i2").tobytes())
-            out.flush()
-            size += 2 * len(data)
-            new_samples += len(data)
-            tmp = state_file.with_suffix(".json.tmp")
-            tmp.write_text(json.dumps({"key": key, "done": i, "bytes": size, "rate": rate, "levelled": levelled}))
-            tmp.replace(state_file)
+                with TIMINGS.time("level"):
+                    audio = level(audio, rate)
+            with TIMINGS.time("write"):
+                data = np.concatenate([np.clip(audio, -1.0, 1.0), np.zeros(int(pause * rate), dtype=np.float32)])
+                out.write((data * 32767).astype("<i2").tobytes())
+                out.flush()
+                size += 2 * len(data)
+                new_samples += len(data)
+                tmp = state_file.with_suffix(".json.tmp")
+                tmp.write_text(json.dumps({"key": key, "done": i, "bytes": size, "rate": rate, "levelled": levelled}))
+                tmp.replace(state_file)
             if tracker:
                 tracker.add(len(text))
             REPORT.progress(i, len(script), size / 2 / rate / 60, tracker)
@@ -1775,7 +1860,9 @@ def audio_seconds(path: Path) -> float:
 
 def run_ffmpeg(command: list[str]) -> None:
     """ffmpeg, with a full disk turned into the error that says so: ffmpeg only says it in its own words."""
-    done = subprocess.run(command, capture_output=True)
+    # its own session: Ctrl+C or a closed Terminal stops the reading, not the chapter being written meanwhile
+    # (an exception in this thread still stops it: subprocess.run kills its process then)
+    done = subprocess.run(command, capture_output=True, start_new_session=True)
     if done.returncode:
         if b"No space left on device" in done.stderr:
             raise OSError(errno.ENOSPC, "No space left on device")
@@ -2233,13 +2320,19 @@ def keep_chapters(chapters: list[Chapter], min_chars: int) -> list[Chapter]:
     copyright), but never a short chapter of the story itself: a prologue, a letter, an epilogue."""
     def words(c: Chapter) -> bool:
         return bool(re.search(r"[^\W\d_]", "".join(c.paragraphs)))
-    long = [i for i, c in enumerate(chapters) if c.chars >= min_chars]
+    def story(c: Chapter) -> bool:
+        """Long enough, and not the title, copyright and dedication pages run together: once the
+        publisher's lines and the short ones around them are set aside, too little is left."""
+        if c.named or c.chars < min_chars or not PUBLISHER.search(" ".join(c.paragraphs)):
+            return c.chars >= min_chars
+        return sum(len(p) for p in c.paragraphs if len(p) >= 120 and not PUBLISHER.search(p)) >= min_chars
+    long = [i for i, c in enumerate(chapters) if story(c)]
     if not long:                                     # poems, short stories: every piece is short, but not the book
         kept = [c for c in chapters if words(c) and not is_front_matter(c) and not PUBLISHER.search(" ".join(c.paragraphs))]
         return kept if sum(c.chars for c in kept) >= min_chars else []
     first, last = long[0], long[-1]
     return [c for i, c in enumerate(chapters)
-            if c.chars >= min_chars or c.chars and words(c)
+            if story(c) or c.chars and words(c)
             and (first < i < last or c.named and c.chars >= min(150, min_chars) and not is_front_matter(c)
                  and not PUBLISHER.search(" ".join(c.paragraphs)))]
 
@@ -2847,10 +2940,43 @@ def run_book(book: Book, selection: list[int], language: str, args, out_dir: Pat
         REPORT.log(f"Audiobook written to {target} ({len(done)} of {len(book.chapters)} chapters)")
         return target
 
+    # A finished chapter is encoded by ffmpeg, in its own process, while the voice reads the
+    # next one: the voice never waits for it. Only one encoding at a time, so the order holds.
+    from concurrent.futures import ThreadPoolExecutor
+    encoder = ThreadPoolExecutor(max_workers=1, thread_name_prefix="encode")
+    pending: list = []                               # (chapter number, its encoding)
+
+    def encode_timed(pcm, rate, target, tags):
+        with TIMINGS.time("encode"):
+            encode(pcm, rate, target, tags)
+
+    def finish_pending(wait: bool = True) -> None:
+        """The chapters written so far are said to be finished; an encoding that failed stops the reading now."""
+        while pending and (wait or pending[0][1].done()):
+            n, job = pending[0]
+            with TIMINGS.time("wait"):
+                job.result()                         # its error, if any, is raised here, in the reading thread
+            pending.pop(0)
+            REPORT.chapter(n, finished=True)
+
+    def settle() -> BaseException | None:
+        """After a stop or an error: wait for the chapter being written. Returns its error, if any."""
+        error = None
+        for n, job in pending:
+            try:
+                job.result()
+                REPORT.chapter(n, finished=True)
+            except Exception as e:
+                error = error or e
+        pending.clear()
+        return error
+
+    TIMINGS.seconds.clear()
     reading_from = time.time()
     with keep_awake():
         try:
-            synth = make_synth(args, language) if todo else None
+            with TIMINGS.time("load"):
+                synth = make_synth(args, language) if todo else None
             reading_from = time.time()
             if todo and not loaded and not DOWNLOADED:
                 save_load_time(model, reading_from - started)    # shown the next time this model loads
@@ -2859,14 +2985,20 @@ def run_book(book: Book, selection: list[int], language: str, args, out_dir: Pat
                 REPORT.log(f"[{n}/{len(book.chapters)}] {chapter.title}")
                 REPORT.chapter(n)
                 pcm = out_dir / f".tmp-{n:02d}.pcm"
-                _, seconds, rate = render_chapter(synth, scripts[n], pcm, tracker)
+                _, seconds, rate = render_chapter(synth, scripts[n], pcm, tracker, between=lambda: finish_pending(wait=False))
                 audio_seconds += seconds
-                encode(pcm, rate, chapter_target(out_dir, n, chapter, fmt),
-                       {"title": chapter.title, "album": book.title, "artist": book.author, "track": str(n), "genre": "Audiobook"})
-                REPORT.chapter(n, finished=True)
+                finish_pending()
+                pending.append((n, encoder.submit(encode_timed, pcm, rate, chapter_target(out_dir, n, chapter, fmt),
+                                                  {"title": chapter.title, "album": book.title, "artist": book.author,
+                                                   "track": str(n), "genre": "Audiobook"})))
+            finish_pending()
         except (Stopped, KeyboardInterrupt):
+            settle()                                 # the chapter read just before is still written
             raise
         except Exception as e:
+            written = settle()
+            if written is not None and disk_full(written, out_dir) and not disk_full(e, out_dir):
+                e = written                          # the disk filled while a chapter was written: that is what to say
             # The chapters already read are not lost: the audiobook is built with them before giving up.
             if not disk_full(e, out_dir):
                 try:
@@ -2876,6 +3008,8 @@ def run_book(book: Book, selection: list[int], language: str, args, out_dir: Pat
             if disk_full(e, out_dir):
                 raise SystemExit(DISK_FULL) from e
             raise
+        finally:
+            encoder.shutdown(wait=False)             # nothing is left to encode: every job was waited for above
 
     elapsed = time.time() - started
     if audio_seconds:
@@ -2888,7 +3022,8 @@ def run_book(book: Book, selection: list[int], language: str, args, out_dir: Pat
         notes.append(f"{len(SKIPPED)} passage{'s' if len(SKIPPED) > 1 else ''} the voice could not read "
                      f"{'were' if len(SKIPPED) > 1 else 'was'} left out.")
     try:
-        target = assemble()
+        with TIMINGS.time("m4b"):
+            target = assemble()
     except Exception as e:
         if disk_full(e, out_dir):
             raise SystemExit(DISK_FULL) from e
@@ -2897,8 +3032,34 @@ def run_book(book: Book, selection: list[int], language: str, args, out_dir: Pat
         notes.append(copy_to_icloud(target))
     elif args.iphone:
         REPORT.log("The iPhone copy needs the m4a format (with ffmpeg) to build the audiobook file.")
+    if todo and TIMINGS.summary(time.time() - started):
+        REPORT.log(TIMINGS.summary(time.time() - started))
+        save_timings(model, time.time() - started, audio_seconds)
     REPORT.log(f"Files are in {out_dir}")
     return [n for n in notes if n]
+
+
+TIMINGS_FILE = Path.home() / "Audiobooks" / ".timings.json"
+
+
+def save_timings(model: str, total: float, audio: float) -> None:
+    """The last readings' measures, by model, to know where the time goes on this Mac."""
+    try:
+        known = json.loads(TIMINGS_FILE.read_text())
+        known = known if isinstance(known, dict) else {}
+    except (OSError, ValueError):
+        known = {}
+    runs = known.get(model) if isinstance(known.get(model), list) else []
+    runs.append({"total": round(total, 1), "audio": round(audio, 1),
+                 **{k: round(v, 1) for k, v in TIMINGS.seconds.items()}})
+    known[model] = runs[-20:]
+    try:
+        TIMINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        tmp = TIMINGS_FILE.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(known, indent=1))
+        tmp.replace(TIMINGS_FILE)
+    except OSError:
+        pass
 
 
 def open_book(path: Path, min_chars: int) -> Book:
@@ -3971,7 +4132,8 @@ class WebReport(Report):
             self.title = f"{label}, voice {done + 1} of {total}" if total > 1 else label
 
     def chapter(self, n: int, finished: bool = False) -> None:
-        self.now, self.i, self.total = n, 0, 0
+        if not finished:                             # finished: written while the next one is already being read
+            self.now, self.i, self.total = n, 0, 0
         for seg in self.segments:
             if seg["n"] == n:
                 seg["p"] = 100 if finished else 0
