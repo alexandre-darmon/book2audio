@@ -428,6 +428,24 @@ def test_m4b_chapter_markers(tmp_path):
     assert "La Maison du quai" in info and "Jeanne Exemple" in info
 
 
+def test_m4b_chapters_are_read_back(tmp_path, monkeypatch):
+    # what the page's player shows: the titles as written, and where each chapter starts
+    monkeypatch.setattr(b, "_ffmpeg", [FFMPEG])
+    files = chapter_files(tmp_path, [1.0, 0.8], ["Le départ", "Deux = b;c"])
+    target = tmp_path / "book.m4b"
+    b.build_m4b(files, target, book_named())
+    marks = b.m4b_chapters(target)
+    assert [m["title"] for m in marks] == ["Le départ", "Deux = b;c"]
+    assert marks[0]["start"] == 0 and marks[1]["start"] == pytest.approx(1.0, abs=0.12)
+    bad = tmp_path / "bad.m4b"
+    bad.write_bytes(b"not audio at all")
+    assert b.m4b_chapters(bad) == []
+    monkeypatch.setattr(b, "_ffmpeg", [None])
+    assert b.m4b_chapters(target) == []
+    monkeypatch.setattr(b, "_ffmpeg", [str(tmp_path / "no-ffmpeg")])
+    assert b.m4b_chapters(target) == []
+
+
 def m4b_tags(path: Path) -> dict[str, str]:
     """The tags of an audiobook file, from the ffmetadata header ffmpeg reads back."""
     out = subprocess.run([FFMPEG, "-v", "error", "-i", str(path), "-f", "ffmetadata", "-"],

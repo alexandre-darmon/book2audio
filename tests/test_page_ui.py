@@ -225,6 +225,7 @@ SCRIPT_TEXTS = [
     "3 books waiting, about 5 h 20 min of reading",
     "Copied to iCloud Drive. On your iPhone: Files, iCloud Drive, Audiobooks, then open the .m4b file in an audiobook player.",
     "The audiobook is the .m4b file in its folder.",
+    "This audiobook could not be played here. Open its folder to find the .m4b file.", "No audio yet for this book.",
     # tabs and the drop zone
     "Add another ebook", "Reading 3 books...", "Reading la maison.pdf...",
     "3 books to set up. Each one goes into the queue when you click Create the audiobook; the reading starts with the first.",
@@ -271,6 +272,14 @@ def test_text_written_by_the_script_is_french():
                                   "Create and play the sample of Marie", "Creating the sample of Marie"])
 def test_button_labels_are_french(text):
     assert not still_english(text, label=True)
+
+
+@needs_node
+@pytest.mark.parametrize("text, label, expected", [("Play the audiobook", False, "Écouter le livre audio"),
+                                                   ("Play Le Quai", True, "Écouter Le Quai"), ("Chapter", False, "Chapitre"),
+                                                   ("Starts again where you stopped listening.", False, "Reprend là où vous vous étiez arrêté.")])
+def test_the_player_of_a_finished_book_is_french(text, label, expected):
+    assert fr(text, label) == expected
 
 
 @needs_node
@@ -677,5 +686,85 @@ def test_a_failed_book_shows_what_to_do_and_keeps_the_detail(server):
             what = page.locator("#qlist .q .note")           # the status of a failed book takes the look of a note
             sync_api.expect(what).to_have_text(re.compile(r"^Échec : Ce Mac a manqué de mémoire"), timeout=10000)
             assert what.get_attribute("title") == detail    # the cause, in English, when the failure is hovered
+        finally:
+            browser.close()
+
+
+def test_a_finished_book_plays_in_the_page(server, tmp_path, monkeypatch):
+    import imageio_ffmpeg
+    import pdf_fixtures
+    sync_api = playwright_api()
+    url = server[0]
+    ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
+
+    def read_quickly(book, selection, language, args, out_dir):     # two short real chapters, joined as the reading does
+        files = []
+        for n in selection:
+            target = b.chapter_target(out_dir, n, book.chapters[n - 1], "m4a")
+            subprocess.run([ffmpeg, "-v", "error", "-y", "-f", "lavfi", "-i", f"sine=frequency={300 + 100 * n}:duration=1.5",
+                            "-c:a", "aac", str(target)], check=True)
+            files.append((book.chapters[n - 1].title, target))
+        b.build_m4b(files, out_dir / b.m4b_name(book.title, out_dir), book)
+        return []
+    monkeypatch.setattr(b, "run_book", read_quickly)
+
+    def post(path, data=None, headers=None, raw=None):
+        body = raw if raw is not None else json.dumps(data or {}).encode()
+        return json.loads(urllib.request.urlopen(urllib.request.Request(url + path, data=body, headers=headers or {}), timeout=20).read())
+    post("/stop")
+    for q in status(url)["queue"]:                       # the books of the tests before: only this one is read
+        post("/queue/remove", {"id": q["id"]})
+    path = tmp_path / "listen.pdf"
+    pdf_fixtures.make(str(path), outline=True, chapters=2, title="Listen")      # an English word: the title stays as it is
+    shown = post("/open", headers={"X-Name": "listen.pdf"}, raw=path.read_bytes())
+    post("/queue/add", {"id": shown["id"], "chapters": [1, 2]})
+    post("/queue/start")
+    for _ in range(200):
+        row = next(iter(status(url)["queue"]), {})
+        if row.get("status") in ("done", "error"):
+            break
+        time.sleep(0.05)
+    assert row["status"] == "done" and row["listen"], row
+    with sync_api.sync_playwright() as p:
+        browser = launch_browser(p)
+        try:
+            page = browser.new_context(locale="fr-FR").new_page()
+            errors = []
+            page.on("pageerror", lambda e: errors.append(str(e)))
+            page.goto(url)
+            if not page.evaluate("""new Audio().canPlayType('audio/mp4; codecs="mp4a.40.2"')"""):
+                skip_or_fail("this Chromium cannot play AAC")
+            expect = sync_api.expect
+            play = page.locator("#qlist .q .play")
+            expect(play).to_have_text("Écouter le livre audio", timeout=10000)
+            assert play.get_attribute("aria-label").startswith("Écouter ")
+            play.click()
+            expect(page.locator("#listen")).to_be_visible()
+            expect(page.locator("#ltitle")).to_have_text("Listen")
+            expect(page.locator("#lnote")).to_have_text("Reprend là où vous vous étiez arrêté.")
+            expect(page.locator("#lchap option")).to_have_count(2)
+            assert "/audio?id=" in page.evaluate("$('lplayer').src")
+            page.wait_for_function("$('lplayer').readyState >= 1")
+
+            # chapter 2: the player goes to where it starts in the .m4b
+            second = float(page.locator("#lchap option").nth(1).get_attribute("value"))
+            assert second == pytest.approx(1.5, abs=0.15)
+            page.select_option("#lchap", index=1)
+            page.wait_for_function(f"Math.abs($('lplayer').currentTime - {second}) < 0.6")
+            page.wait_for_function("localStorage.getItem('book2audio.listen.' + listenId)")   # kept, to start there next time
+
+            # the queue is drawn again on every poll: the player is not
+            page.evaluate("window.kept = $('lplayer')")
+            for _ in range(2):
+                with page.expect_response(lambda r: "/status?" in r.url):
+                    page.evaluate("poll()")
+            assert page.evaluate("$('lplayer') === window.kept && $('lplayer').src.includes('/audio?id=')")
+            assert page.evaluate("$('lplayer').currentTime") > 1          # still in chapter 2, or at its end
+            expect(page.locator("#listen")).to_be_visible()
+
+            # the book removed from the queue: its player goes with it
+            page.locator("#qlist .q .rm").click()
+            expect(page.locator("#listen")).to_be_hidden()
+            assert not errors, errors
         finally:
             browser.close()

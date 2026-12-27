@@ -1977,6 +1977,24 @@ def audio_seconds(path: Path) -> float:
     return int(h) * 3600 + int(m) * 60 + float(sec)
 
 
+AUDIO_TYPES = {".m4b": "audio/mp4", ".m4a": "audio/mp4", ".mp3": "audio/mpeg", ".wav": "audio/wav"}
+
+
+def m4b_chapters(path: Path) -> list[dict]:
+    """The chapter markers of an audiobook file, for the page's player: [{"title", "start"}], start in seconds.
+    Empty when ffmpeg is missing or says nothing it can be read from: the whole book still plays."""
+    exe = ffmpeg_exe()
+    if not exe:
+        return []
+    try:
+        out = subprocess.run([exe, "-hide_banner", "-i", str(path)], capture_output=True, text=True,
+                             encoding="utf-8", errors="replace", timeout=20).stderr
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    found = re.finditer(r"Chapter #\d+:\d+: start (\d+(?:\.\d+)?), end \d+(?:\.\d+)?(?:[ \t]*\n\s*Metadata:[ \t]*\n\s*title\s*: ([^\n]*))?", out)
+    return [{"title": (m.group(2) or "").strip() or str(k), "start": float(m.group(1))} for k, m in enumerate(found, 1)]
+
+
 def run_ffmpeg(command: list[str]) -> None:
     """ffmpeg, with a full disk turned into the error that says so: ffmpeg only says it in its own words."""
     # its own session: Ctrl+C or a closed Terminal stops the reading, not the chapter being written meanwhile
@@ -2628,9 +2646,9 @@ def default_out(book: Book, reserved: dict[str, str] | None = None) -> Path:
     return root / f"{names[-1]} {n}"
 
 
-def m4b_name(book: Book, out_dir: Path) -> str:
+def m4b_name(title: str, out_dir: Path) -> str:
     """The audiobook is named like its folder ("Tome 1 - Dupont.m4b"), so two books never share a name in iCloud."""
-    base = safe_name(book.title)
+    base = safe_name(title)
     mine = out_dir.parent == Path.home() / "Audiobooks" and out_dir.name.startswith(base)
     return (out_dir.name if mine else base) + ".m4b"
 
@@ -3272,7 +3290,7 @@ def start_again_if_another_voice(book: Book, out_dir: Path, key: dict) -> str:
     old = [out_dir / name for name, k in made.items() if k != key and (out_dir / name).exists()]
     if not old:
         return ""
-    books = {out_dir / m4b_name(book, out_dir), out_dir / f"{safe_name(book.title)}.m4b"}
+    books = {out_dir / m4b_name(book.title, out_dir), out_dir / f"{safe_name(book.title)}.m4b"}
     for path in old + [p for p in books if p.exists()]:
         to_trash(path)
     for path in [*out_dir.glob(".tmp-*.pcm"), *out_dir.glob(".tmp-*.json")]:
@@ -3332,7 +3350,7 @@ def run_book(book: Book, selection: list[int], language: str, args, out_dir: Pat
                 if chapter_target(out_dir, n, c, fmt).exists()]
         if args.no_m4b or fmt != "m4a" or not done:
             return None
-        target = out_dir / m4b_name(book, out_dir)
+        target = out_dir / m4b_name(book.title, out_dir)
         cover = None
         if book.cover:
             cover = out_dir / f"cover{book.cover_ext}"
@@ -3651,6 +3669,9 @@ PAGE = r"""<!doctype html>
   .q.error .note { color:var(--danger); }
   .q .hint { grid-column:2 / 4; font-size:13px; color:var(--soft); } .q .hint.warn { color:var(--danger); }
   .row { display:flex; gap:10px; flex-wrap:wrap; align-items:center; margin-top:14px; }
+  #listen { display:grid; gap:8px; margin-top:14px; padding:12px 14px; border:1px solid var(--line); border-radius:8px; background:var(--bg); }
+  #listen .lhead { display:flex; gap:12px; align-items:baseline; } #listen .t { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  #lclose, #lnote { font-size:13px; } #lplayer { width:100%; }
 
   /* Add a book */
   #drop { border:1px dashed var(--faint); border-radius:10px; text-align:center; padding:44px 20px; cursor:pointer; color:var(--soft); transition:border-color .12s, background .12s; }
@@ -3789,6 +3810,12 @@ PAGE = r"""<!doctype html>
   <section id="queue" class="panel hide">
     <h3>Queue</h3>
     <div id="qlist"></div>
+    <div id="listen" class="hide">
+      <div class="lhead"><b class="t" id="ltitle"></b><a id="lclose" href="#">Close</a></div>
+      <label class="field" id="lchapwrap">Chapter<select id="lchap"></select></label>
+      <audio id="lplayer" controls preload="metadata"></audio>
+      <span class="soft" id="lnote">Starts again where you stopped listening.</span>
+    </div>
     <div class="row">
       <button id="qstart" class="main">Start reading</button>
       <span id="qnote" class="soft" style="font-size:13px"></span>
@@ -3906,6 +3933,9 @@ const WORDS = { ...MODELS_FR,
   "When the book is finished, its audiobook file (.m4b) is copied to iCloud Drive, in a folder named Audiobooks. From there it appears on your iPhone and your other Apple devices: open the Files app, then iCloud Drive, then Audiobooks. The original stays on this Mac.":
     "Quand le livre est terminé, son fichier de livre audio (.m4b) est copié dans iCloud Drive, dans un dossier nommé Audiobooks. Il apparaît alors sur votre iPhone et vos autres appareils Apple : ouvrez l'app Fichiers, puis iCloud Drive, puis Audiobooks. L'original reste sur ce Mac.",
   "Play a 1-minute preview":"Écouter un aperçu d'une minute", "Compare models":"Comparer les modèles", "Open folder":"Ouvrir le dossier", "Remove":"Retirer",
+  "Play the audiobook":"Écouter le livre audio", "Chapter":"Chapitre", "Starts again where you stopped listening.":"Reprend là où vous vous étiez arrêté.",
+  "This audiobook could not be played here. Open its folder to find the .m4b file.":"Ce livre audio n'a pas pu être lu ici. Ouvrez son dossier pour trouver le fichier .m4b.",
+  "No audio yet for this book.":"Pas encore d'audio pour ce livre.",
   "Add to the queue":"Ajouter à la file", "Same passage, each model, timed on this Mac":"Même passage, chaque modèle, chronométré sur ce Mac",
   "Waiting":"En attente", "Reading now":"Lecture en cours", "Ready":"Prêt", "Failed":"Échec",
   "Copied to iCloud Drive. On your iPhone: Files, iCloud Drive, Audiobooks, then open the .m4b file in an audiobook player.":
@@ -4021,7 +4051,7 @@ function french(s, label) {                          // label: the text is a but
   if (out === null) for (const [re, fn, only] of RULES) { if (only && !label) continue; const m = core.match(re); if (m) { out = fn(...m); break; } }
   return out === null || out === core ? s : s.replace(core, () => out);
 }
-const KEEP = "#log, #title, #chapters .t, .q .t, #tabs, #cscript, script, style";      // the book's own words stay as they are
+const KEEP = "#log, #title, #chapters .t, .q .t, #ltitle, #lchap option, #tabs, #cscript, script, style";      // the book's own words stay as they are
 const ATTRS = ["title", "aria-label", "placeholder"];
 const labels = node => ATTRS.forEach(a => { const v = node.getAttribute(a); if (v) { const t = french(v, true); if (t !== v) node.setAttribute(a, t); } });
 function translate(node) {
@@ -4302,7 +4332,7 @@ function showQueue(s) {
   s.queue.forEach(q => {
     const row = document.createElement("div"); row.className = "q " + q.status;
     const k = order.indexOf(q), canMove = k >= 0 && order.length > 1;
-    row.innerHTML = `${canMove ? '<span class="grip" aria-hidden="true">⋮⋮</span>' : '<span class="dot"></span>'}<span class="t"></span><span class="links"><a class="open">Open folder</a>${q.status === "running" ? "" : `<a class="rm">Remove</a>`}</span>
+    row.innerHTML = `${canMove ? '<span class="grip" aria-hidden="true">⋮⋮</span>' : '<span class="dot"></span>'}<span class="t"></span><span class="links">${q.listen ? '<a class="play" href="#">Play the audiobook</a>' : ""}<a class="open">Open folder</a>${q.status === "running" ? "" : `<a class="rm">Remove</a>`}</span>
       <span class="meta"><span class="what"></span><span class="mini"><i style="width:${q.chapters ? 100 * q.done / q.chapters : 0}%"></i></span><span>${q.done} of ${q.chapters} chapters</span></span>`;
     row.querySelector(".t").textContent = q.title;
     const what = row.querySelector(".what"); what.textContent = q.status === "error" && q.note ? "Failed: " + q.note : STATUS[q.status]; if (q.status === "error") { what.className = "note"; what.title = q.detail || ""; }
@@ -4328,9 +4358,12 @@ function showQueue(s) {
         const id = dragId, r = row.getBoundingClientRect(), after = e.clientY > r.top + r.height / 2; dragId = ""; moveTo(id, q.id, after); };
     }
     row.querySelector(".open").onclick = () => post("/folder", { id:q.id }).catch(fail);
+    const play = row.querySelector(".play");
+    if (play) { play.setAttribute("aria-label", `Play ${q.title}`); play.onclick = e => { e.preventDefault(); openListen(q.id); }; }
     const a = row.querySelector(".rm"); if (a) a.onclick = () => post("/queue/remove", { id:q.id }).then(poll).catch(fail);
     $("qlist").append(row);
   });
+  if (listenId && !s.queue.some(q => q.id === listenId && q.listen)) closeListen();     // removed, or being read again
   const todo = s.queue.filter(q => q.status === "waiting" || q.status === "error").length;
   const started = s.queue.some(q => q.done > 0 && q.status !== "done");
   $("qstart").textContent = started ? "Resume reading" : "Start reading";
@@ -4440,6 +4473,48 @@ const setAll = fn => { document.querySelectorAll("#chapters .ch").forEach(r => r
 $("all").onclick = () => setAll(r => !r.classList.contains("skip")); $("none").onclick = () => setAll(() => false);
 $("todo").onclick = () => setAll(r => !r.classList.contains("done") && !r.classList.contains("skip"));
 $("closebook").onclick = closeBook;
+
+// The player of a finished book. It sits outside the queue list, which is drawn again on every poll.
+// An .m4b plays whole and its chapters are times in it; without one, each chapter file plays in turn.
+const lplayer = $("lplayer");
+let listenId = "", listenM4b = false, listenSeek = 0, listenSaved = 0;
+const listenKey = () => "book2audio.listen." + listenId;
+function closeListen() { listenId = ""; lplayer.pause(); lplayer.removeAttribute("src"); lplayer.load(); $("listen").classList.add("hide"); }
+function listenTo(file) { lplayer.dataset.f = file; lplayer.src = `/audio?id=${encodeURIComponent(listenId)}&f=${encodeURIComponent(file)}`; if (!listenM4b) $("lchap").value = file; }
+function openListen(id) {
+  api("/listen?id=" + encodeURIComponent(id)).then(r => {
+    listenId = id; listenM4b = !!r.file;
+    $("ltitle").textContent = r.title; $("lchap").innerHTML = "";
+    r.chapters.forEach(c => { const o = document.createElement("option"); o.value = listenM4b ? c.start : c.file; o.textContent = c.title; $("lchap").append(o); });
+    $("lchapwrap").classList.toggle("hide", r.chapters.length < 2);
+    let at = null; try { at = JSON.parse(localStorage.getItem(listenKey())); } catch (e) {}     // where it was left last time
+    const file = listenM4b ? r.file : at && r.chapters.some(c => c.file === at.f) ? at.f : r.chapters[0].file;
+    listenSeek = at && at.f === file ? +at.t || 0 : 0;
+    listenTo(file);
+    $("listen").classList.remove("hide"); $("listen").scrollIntoView({ behavior:"smooth", block:"nearest" });
+  }).catch(e => toast(e.message));
+}
+lplayer.addEventListener("loadedmetadata", () => { if (listenSeek) lplayer.currentTime = listenSeek; listenSeek = 0; lplayer.play().catch(() => {}); });
+lplayer.addEventListener("timeupdate", () => {
+  if (!listenId) return;
+  if (listenM4b) { const now = [...$("lchap").options].filter(o => +o.value <= lplayer.currentTime + 0.5).pop();   // the chapter being heard
+    if (now && $("lchap").value !== now.value) $("lchap").value = now.value; }
+  if (Date.now() - listenSaved < 5000) return;
+  listenSaved = Date.now();
+  try { localStorage.setItem(listenKey(), JSON.stringify({ f:lplayer.dataset.f, t:lplayer.currentTime })); } catch (e) {}
+});
+lplayer.addEventListener("ended", () => {
+  const next = !listenM4b && $("lchap").selectedOptions[0] && $("lchap").selectedOptions[0].nextElementSibling;
+  if (next) { listenSeek = 0; listenTo(next.value); return; }
+  try { localStorage.removeItem(listenKey()); } catch (e) {}     // heard to the end: next time starts at the beginning
+});
+lplayer.addEventListener("error", () => { if (!listenId) return; closeListen(); toast("This audiobook could not be played here. Open its folder to find the .m4b file."); });
+$("lchap").onchange = () => { if (listenM4b) { lplayer.currentTime = +$("lchap").value; lplayer.play().catch(() => {}); } else { listenSeek = 0; listenTo($("lchap").value); } };
+$("lclose").onclick = e => { e.preventDefault(); closeListen(); };
+// one sound at a time: the book, a voice sample, the preview or a comparison
+lplayer.addEventListener("play", () => { vplayer.pause(); document.querySelectorAll("audio").forEach(a => { if (a !== lplayer) a.pause(); }); });
+document.addEventListener("play", e => { if (e.target !== lplayer) lplayer.pause(); }, true);
+vplayer.addEventListener("play", () => lplayer.pause());
 addEventListener("pagehide", () => { const ids = drafts.map(d => d.id).filter(Boolean);    // a reload starts with no tab: free them
   if (ids.length) navigator.sendBeacon("/discard", new Blob([JSON.stringify({ ids })], { type:"application/json" })); });
 $("vall").onclick = () => makeSamples(voiceList().filter(v => !samples.has(v.stem)).map(v => v.id));
@@ -4700,6 +4775,42 @@ def serve_ui(args, port: int = 8765, open_browser: bool = True) -> int:
         return [n for n in chapters if out.exists() and (p := next(iter(out.glob(f"{n:02d} - *.m4a")), None))
                 and made.get(p.name) in (None, key)]
 
+    def audiobook_of(item: dict) -> Path | None:
+        """The .m4b a queued book was given: the very name assemble() writes, never a guess among the files."""
+        out = Path(item["out"])
+        for name in (m4b_name(item["title"], out), f"{safe_name(item['title'])}.m4b"):   # the second: books made before
+            if (out / name).is_file():
+                return out / name
+        return None
+
+    def chapter_files(out: Path) -> list[str]:
+        """The chapter files of a book with no .m4b (WAV or MP3, or no ffmpeg), in reading order."""
+        try:
+            return sorted(f.name for f in out.iterdir() if re.fullmatch(r"\d{2} - .+\.(m4a|mp3|wav)", f.name))
+        except OSError:
+            return []
+
+    def audio_file(query: str) -> Path | None:
+        """The audio file the page asks for, from a queued book's folder (by its id) or the book being set up.
+        Only a plain audio file name, inside that folder: never a path, a hidden file (.tmp- files, the queue),
+        nor the audio of a book waiting or being read, which may be rewritten."""
+        asked = parse_qs(query)
+        name = Path(asked.get("f", [""])[0]).name
+        if "id" in asked:                            # before the book being set up: the id names the folder
+            with lock:
+                item = next((q for q in items if q["id"] == asked["id"][0]), None)
+            if not item or item["status"] not in ("done", "error") or name.startswith(".") or Path(name).suffix.lower() not in AUDIO_TYPES:
+                return None
+            folder = Path(item["out"])
+        elif session["out"]:
+            folder = session["out"]
+        else:
+            return None
+        path = folder / name
+        if not name or not path.is_file() or path.resolve().parent != folder.resolve():    # a link that leads out
+            return None
+        return path
+
     def made_by(out: Path, book: Book, chapters: list[int]) -> dict[int, dict]:
         """For the page: the model, voice and language each finished chapter was made with, when it is known."""
         made = load_made_with(out)
@@ -4798,32 +4909,44 @@ def serve_ui(args, port: int = 8765, open_browser: bool = True) -> int:
             self.end_headers()
             self.wfile.write(data)
 
-        def send_audio(self, path: Path):
-            data = path.read_bytes()
-            start, end = 0, len(data) - 1
-            past = re.match(r"bytes=(\d+)-", self.headers.get("Range", ""))
-            if past and int(past.group(1)) >= len(data):     # asks for what is past the end of the file
-                self.send_response(416)
-                self.send_header("Content-Range", f"bytes */{len(data)}")
-                self.send_header("Content-Length", "0")
-                self.end_headers()
-                return
-            rng = re.match(r"bytes=(\d*)-(\d*)", self.headers.get("Range", ""))
+        def send_audio(self, path: Path, head: bool = False):
+            """Streamed from the file, in the range asked: a whole audiobook is hundreds of MB, and a player
+            seeking in it asks for many ranges. Several ranges at once, or a range not understood: the whole file."""
+            size = path.stat().st_size
+            start, end = 0, size - 1
+            rng = re.fullmatch(r"bytes=(\d*)-(\d*)", (self.headers.get("Range") or "").strip())
             if rng and (rng.group(1) or rng.group(2)):       # Safari only plays audio served in ranges
-                if rng.group(1):
-                    start = int(rng.group(1))
-                    end = min(int(rng.group(2)), end) if rng.group(2) else end
+                first, last = rng.groups()
+                if first:
+                    start, end = int(first), min(int(last), size - 1) if last else size - 1
                 else:
-                    start = max(0, len(data) - int(rng.group(2)))
+                    start = max(0, size - int(last))
+                if start >= size or (first and last and int(first) > int(last)):   # past the end, or backwards
+                    self.send_response(416)
+                    self.send_header("Content-Range", f"bytes */{size}")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
                 self.send_response(206)
-                self.send_header("Content-Range", f"bytes {start}-{end}/{len(data)}")
+                self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
             else:
                 self.send_response(200)
-            self.send_header("Content-Type", "audio/mp4" if path.suffix in (".m4a", ".m4b") else "audio/wav")
+            self.send_header("Content-Type", AUDIO_TYPES.get(path.suffix.lower(), "audio/wav"))
             self.send_header("Accept-Ranges", "bytes")
-            self.send_header("Content-Length", str(end - start + 1))
+            self.send_header("Content-Length", str(max(0, end - start + 1)))
+            self.send_header("Cache-Control", "no-store")    # a book read again rewrites its .m4b under the same name
             self.end_headers()
-            self.wfile.write(data[start:end + 1])
+            if head:
+                return
+            try:
+                with path.open("rb") as f:
+                    f.seek(start)
+                    left = end - start + 1
+                    while left > 0 and (chunk := f.read(min(65536, left))):
+                        self.wfile.write(chunk)
+                        left -= len(chunk)
+            except (BrokenPipeError, ConnectionResetError):
+                return                               # the browser dropped this range: it does on every seek
 
         def from_elsewhere(self) -> bool:
             """Only this Mac may use the app: a web page renamed to point at it (DNS rebinding) is refused."""
@@ -4855,7 +4978,10 @@ def serve_ui(args, port: int = 8765, open_browser: bool = True) -> int:
                              "detail": q.get("detail", ""),
                              "cover": Path(q["out"]).exists() and any(Path(q["out"]).glob("cover.*")),
                              "iphone": bool(q.get("iphone")) and ICLOUD.exists(),
-                             "chapters": len(q["chapters"]), "done": len(on_disk[q["id"]])} for q in items]
+                             "chapters": len(q["chapters"]), "done": len(on_disk[q["id"]]),
+                             # a finished or failed book can be heard in the page, from its .m4b or its chapters
+                             "listen": q["status"] in ("done", "error") and bool(audiobook_of(q) or chapter_files(Path(q["out"])))}
+                            for q in items]
                 self.reply({"running": state.running, "lines": state.lines[-12:], "i": state.i, "total": state.total,
                             "error": state.error, "percent": state.percent, "left": state.left, "current": state.current,
                             "queue_left": queue_left(on_disk), **(state.waiting_for_model() if state.running else {}),
@@ -4886,12 +5012,24 @@ def serve_ui(args, port: int = 8765, open_browser: bool = True) -> int:
                 self.send_header("Content-Length", str(len(data)))
                 self.end_headers()
                 self.wfile.write(data)
-            elif url.path == "/audio" and session["out"]:
-                name = Path(parse_qs(url.query).get("f", [""])[0]).name
-                path = session["out"] / name
-                if not name or not path.is_file():
+            elif url.path == "/audio":
+                path = audio_file(url.query)
+                if not path:
                     return self.reply({"error": "not found"}, 404)
                 self.send_audio(path)
+            elif url.path == "/listen":               # what the page's player can play of a queued book
+                wanted = parse_qs(url.query).get("id", [""])[0]
+                with lock:
+                    item = next((dict(q) for q in items if q["id"] == wanted), None)
+                ended = item and item["status"] in ("done", "error")     # a book waiting or being read may be rewritten
+                m4b = audiobook_of(item) if ended else None
+                if m4b:                              # one file: its chapters are times in it
+                    return self.reply({"title": item["title"], "file": m4b.name, "chapters": m4b_chapters(m4b)})
+                files = chapter_files(Path(item["out"])) if ended else []
+                if not files:
+                    return self.reply({"error": "No audio yet for this book."}, 404)
+                self.reply({"title": item["title"], "file": "",
+                            "chapters": [{"title": Path(f).stem[5:], "file": f} for f in files]})
             elif url.path == "/voice":                # a voice sample made earlier on this Mac
                 stem = parse_qs(url.query).get("s", [""])[0]
                 path = voice_samples().get(stem) or fetch_published(stem)
@@ -4903,6 +5041,18 @@ def serve_ui(args, port: int = 8765, open_browser: bool = True) -> int:
                 self.send_file(base64.b64decode(ICON_180 if "apple" in url.path else ICON_64), "image/png", cache=True)
             else:
                 self.reply({"error": "not found"}, 404)
+
+        def do_HEAD(self):                        # a player may ask for the size of the audio first
+            if self.from_elsewhere():
+                return
+            url = urlparse(self.path)
+            path = audio_file(url.query) if url.path == "/audio" else None
+            if not path:
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            self.send_audio(path, head=True)
 
         def do_POST(self):
             if self.from_elsewhere():

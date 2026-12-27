@@ -758,6 +758,151 @@ def test_audio_range_past_the_end(app):
     assert status == 416
 
 
+# ---- a finished book played in the page ----
+
+def queue_of(tmp_path, *rows):
+    """A queue file with these books (id, title, status), each in its own folder under tmp_path."""
+    queue_file = tmp_path / ".queue.json"
+    items = []
+    for id_, title, status in rows:
+        out = tmp_path / id_ / title
+        out.mkdir(parents=True)
+        items.append({"id": id_, "title": title, "epub": str(out / ".source.epub"), "out": str(out), "chapters": [1, 2],
+                      "status": status, "note": ""})
+    queue_file.write_text(json.dumps(items))
+    return queue_file, [Path(q["out"]) for q in items]
+
+
+def head(url, path):
+    conn = http.client.HTTPConnection("127.0.0.1", int(url.rsplit(":", 1)[1]), timeout=10)
+    conn.request("HEAD", path)
+    r = conn.getresponse()
+    try:
+        return r.status, dict(r.getheaders()), r.read()
+    finally:
+        conn.close()
+
+
+def listen(url, id_):
+    status, _, body = get(url, f"/listen?id={id_}")
+    return status, json.loads(body)
+
+
+def test_queued_audiobook_is_served_in_ranges(app, tmp_path, monkeypatch):
+    queue_file, (out,) = queue_of(tmp_path, ("1", "Le Livre", "done"))
+    data = bytes(range(256)) * 4000                       # about 1 MB
+    (out / "Le Livre.m4b").write_bytes(data)
+    (out / "01 - Un.mp3").write_bytes(b"ID3 not really")
+    size, path = len(data), "/audio?id=1&f=Le%20Livre.m4b"
+    url, thread, errors = start_on(queue_file, monkeypatch)
+    try:
+        assert not errors, errors
+        status, headers, body = get(url, path)
+        assert status == 200 and body == data and headers["Content-Type"] == "audio/mp4"
+        assert headers["Accept-Ranges"] == "bytes" and headers["Cache-Control"] == "no-store"
+        status, headers, body = get(url, path, headers={"Range": "bytes=1000-1999"})
+        assert status == 206 and body == data[1000:2000] and headers["Content-Range"] == f"bytes 1000-1999/{size}"
+        status, _, body = get(url, path, headers={"Range": "bytes=-24"})
+        assert status == 206 and body == data[-24:]
+        for wrong in ("bytes=20-10", f"bytes={size}-", "bytes=-0"):        # backwards, past the end, nothing
+            status, headers, _ = get(url, path, headers={"Range": wrong})
+            assert status == 416 and headers["Content-Range"] == f"bytes */{size}", wrong
+        status, _, body = get(url, path, headers={"Range": "bytes=0-1,5-6"})   # several ranges: the whole file
+        assert status == 200 and body == data
+        status, headers, body = head(url, path)
+        assert status == 200 and headers["Content-Length"] == str(size) and body == b""
+        assert head(url, "/audio?id=1&f=missing.m4b")[0] == 404 and head(url, "/status")[0] == 404
+        assert get(url, "/audio?id=1&f=01%20-%20Un.mp3")[1]["Content-Type"] == "audio/mpeg"
+    finally:
+        stop_server(url, thread, errors)
+
+
+def test_queued_audio_never_leaves_its_folder(app, tmp_path, monkeypatch):
+    queue_file, (out,) = queue_of(tmp_path, ("1", "Le Livre", "done"))
+    (out / "Le Livre.m4b").write_bytes(b"the book")
+    for name in ("secret.m4a", "secret.wav"):
+        (tmp_path / name).write_bytes(b"secret")
+        (out.parent / name).write_bytes(b"secret")
+    for name in (".tmp-Le Livre.m4b", "cover.jpg", ".queue.json", ".made_with.json"):
+        (out / name).write_bytes(b"secret")
+    (out / "lien.m4a").symlink_to(tmp_path / "secret.m4a")   # a link in the folder that leads out of it
+    url, thread, errors = start_on(queue_file, monkeypatch)
+    try:
+        assert not errors, errors
+        for query in ("id=1&f=../secret.m4a", "id=1&f=..%2Fsecret.m4a", "id=1&f=%2e%2e/secret.wav",
+                      f"id=1&f={tmp_path / 'secret.wav'}", "id=1&f=.tmp-Le%20Livre.m4b", "id=1&f=cover.jpg",
+                      "id=1&f=.queue.json", "id=1&f=.made_with.json", "id=1&f=", "id=1&f=.", "id=1&f=..", "id=1",
+                      "id=9&f=Le%20Livre.m4b", "id=../x&f=Le%20Livre.m4b", "id=&f=Le%20Livre.m4b", "id=1&f=lien.m4a"):
+            status, _, body = get(url, "/audio?" + query)
+            assert status == 404 and b"secret" not in body, query
+        assert get(url, "/audio?id=1&f=Le%20Livre.m4b")[2] == b"the book"
+    finally:
+        stop_server(url, thread, errors)
+
+
+def test_audio_streams_and_survives_a_dropped_connection(app, tmp_path, monkeypatch, capsys):
+    queue_file, (out,) = queue_of(tmp_path, ("1", "Le Livre", "done"))
+    data = bytes(range(256)) * 32000                      # 8 MB: more than a socket holds
+    (out / "Le Livre.m4b").write_bytes(data)
+    url, thread, errors = start_on(queue_file, monkeypatch)
+    try:
+        assert not errors, errors
+
+        def whole_file_in_memory(self):
+            raise AssertionError(f"{self} read whole")
+        monkeypatch.setattr(Path, "read_bytes", whole_file_in_memory)
+        status, _, body = get(url, "/audio?id=1&f=Le%20Livre.m4b", headers={"Range": "bytes=100-"})
+        assert status == 206 and body == data[100:]
+        port = int(url.rsplit(":", 1)[1])
+        for _ in range(3):                                # the browser drops a range when the player seeks
+            with socket.create_connection(("127.0.0.1", port), timeout=10) as sock:
+                sock.sendall(f"GET /audio?id=1&f=Le%20Livre.m4b HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n".encode())
+                assert sock.recv(12).startswith(b"HTTP/1.0 200")
+        time.sleep(0.5)
+        assert alive(url)
+        assert "Traceback" not in capsys.readouterr().err
+    finally:
+        monkeypatch.undo()
+        stop_server(url, thread, errors)
+
+
+def test_status_says_when_a_book_can_be_played(app, tmp_path, monkeypatch):
+    queue_file, outs = queue_of(tmp_path, ("1", "Le Livre", "done"), ("2", "Sans livre", "done"), ("3", "Attend", "waiting"),
+                                ("4", "Rien", "done"), ("5", "Raté", "error"))
+    (outs[0] / "Le Livre.m4b").write_bytes(b"not audio")
+    (outs[1] / "01 - Premier.wav").write_bytes(b"x")
+    (outs[1] / ".tmp-02 - Second.wav").write_bytes(b"x")
+    (outs[2] / "Attend.m4b").write_bytes(b"x")
+    (outs[3] / "cover.jpg").write_bytes(b"x")
+    (outs[4] / "Raté.m4b").write_bytes(b"x")
+    url, thread, errors = start_on(queue_file, monkeypatch)
+    try:
+        assert not errors, errors
+        assert [q["listen"] for q in call(url, "/status")[1]["queue"]] == [True, True, False, False, True]
+        assert listen(url, "1") == (200, {"title": "Le Livre", "file": "Le Livre.m4b", "chapters": []})
+        assert listen(url, "2") == (200, {"title": "Sans livre", "file": "",
+                                          "chapters": [{"title": "Premier", "file": "01 - Premier.wav"}]})
+        for wanted in ("9", "4", "3", ""):
+            assert listen(url, wanted) == (404, {"error": "No audio yet for this book."}), wanted
+    finally:
+        stop_server(url, thread, errors)
+
+
+def test_a_book_being_read_cannot_be_played(app):
+    url = app["url"]
+    clear_queue(url)
+    shown = open_book(app, "epub")
+    call(url, "/queue/add", {"id": shown["id"], "chapters": [1]})
+    call(url, "/queue/start")
+    q = wait_until(lambda: (lambda q: q if q["status"] == "running" else None)(call(url, "/status")[1]["queue"][0]))
+    out = app["home"] / "Audiobooks" / "Le Quai"
+    (out / "Le Quai.m4b").write_bytes(b"being written")
+    assert not call(url, "/status")[1]["queue"][0]["listen"]
+    assert listen(url, q["id"])[0] == 404
+    assert get(url, f"/audio?id={q['id']}&f=Le%20Quai.m4b")[0] == 404
+    clear_queue(url)
+
+
 def test_cover_and_voice_refuse_paths(app):
     url = app["url"]
     secret = app["home"] / "secret.png"
