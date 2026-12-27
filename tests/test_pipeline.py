@@ -1391,6 +1391,22 @@ def test_another_voice_also_reads_again_chapters_not_chosen(tmp_path, voices, sa
     assert {k: v["voice"] for k, v in made_with(out).items()} == dict.fromkeys(CHAPTER_FILES, "b")
 
 
+def test_chapters_to_read_again_survive_a_stop(tmp_path, voices, sandbox):
+    # another voice, only chapter 3 ticked: 1-2 go to the Trash and are read again; Stop during chapter 2,
+    # then the queue resumes with its own selection, [3]: chapter 2 must still be read again
+    book = make_epub(tmp_path / "book.epub", TITLES)
+    out = tmp_path / "out"
+    b.run_book(book, [1, 2], "fr", make_args(voice="a"), out)
+    voices.stop_at = len(b.build_script(book.chapters[0], True, "fr")) + 2
+    with pytest.raises(b.Stopped):
+        b.run_book(book, [3], "fr", make_args(voice="b"), out)
+    assert b.load_read_again(out) >= {2}
+    b.run_book(book, [3], "fr", make_args(voice="b"), out)
+    assert [m["title"] for m in m4b_chapters(out / "Le Livre.m4b")] == TITLES
+    assert {k: v["voice"] for k, v in made_with(out).items()} == dict.fromkeys(CHAPTER_FILES, "b")
+    assert b.load_read_again(out) == set()
+
+
 @pytest.mark.parametrize("change", [{"speed": 1.2}, {"model": "kyutai"}])
 def test_another_speed_or_model_starts_again(tmp_path, voices, sandbox, change):
     book = make_epub(tmp_path / "book.epub", TITLES[:2])

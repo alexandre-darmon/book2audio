@@ -2508,17 +2508,30 @@ def reading_key(args, language: str) -> dict:
 MADE_WITH = ".made-with.json"                    # in a book's folder: the reading key of each finished chapter file
 
 
-def load_made_with(out_dir: Path) -> dict[str, dict]:
+def _made_record(out_dir: Path) -> dict:
     try:
-        files = json.loads((out_dir / MADE_WITH).read_text()).get("files")
-    except (OSError, ValueError, AttributeError):
+        record = json.loads((out_dir / MADE_WITH).read_text())
+    except (OSError, ValueError):
         return {}
+    return record if isinstance(record, dict) else {}
+
+
+def load_made_with(out_dir: Path) -> dict[str, dict]:
+    files = _made_record(out_dir).get("files")
     return {k: v for k, v in files.items() if isinstance(v, dict)} if isinstance(files, dict) else {}
 
 
-def save_made_with(out_dir: Path, files: dict[str, dict]) -> None:
+def load_read_again(out_dir: Path) -> set[int]:
+    """Chapters moved to the Trash for another voice and not read again yet: a Stop must not lose them."""
+    again = _made_record(out_dir).get("again")
+    return {n for n in again if isinstance(n, int) and not isinstance(n, bool)} if isinstance(again, list) else set()
+
+
+def save_made_with(out_dir: Path, files: dict[str, dict], again: set[int] | None = None) -> None:
+    if again is None:
+        again = load_read_again(out_dir)
     tmp = out_dir / (MADE_WITH + ".tmp")
-    tmp.write_text(json.dumps({"version": 1, "files": files}, ensure_ascii=False, indent=1))
+    tmp.write_text(json.dumps({"version": 1, "files": files, "again": sorted(again)}, ensure_ascii=False, indent=1))
     tmp.replace(out_dir / MADE_WITH)
 
 
@@ -3335,20 +3348,21 @@ def start_again_if_another_voice(book: Book, out_dir: Path, key: dict) -> tuple[
     """Chapters made with another voice, model or speed are never mixed with this reading in one audiobook:
     they go to the Trash, with the audiobook built from them, and the book is read again.
     Returns the note to show and the chapters moved to the Trash, which must be read again with this voice."""
-    made = load_made_with(out_dir)
+    made, waiting = load_made_with(out_dir), load_read_again(out_dir)
+    waiting = {n for n in waiting if 1 <= n <= len(book.chapters)}
     # A file with no record (a folder made before the record existed, or copied in) counts as this voice:
     # audio is never thrown away on a guess.
     old = [out_dir / name for name, k in made.items() if not same_reading(k, key) and (out_dir / name).exists()]
     if not old:
-        return "", []
+        return "", sorted(waiting)                   # chapters trashed by an earlier run that was stopped
     numbers = {chapter_target(out_dir, n, c, ext).name: n for n, c in enumerate(book.chapters, 1) for ext in ("m4a", "mp3", "wav")}
-    trashed = sorted({numbers[p.name] for p in old if p.name in numbers})
+    trashed = sorted({numbers[p.name] for p in old if p.name in numbers} | waiting)
     books = {out_dir / m4b_name(book.title, out_dir), out_dir / f"{safe_name(book.title)}.m4b"}
     for path in old + [p for p in books if p.exists()]:
         to_trash(path)
     for path in [*out_dir.glob(".tmp-*.pcm"), *out_dir.glob(".tmp-*.json")]:
         path.unlink(missing_ok=True)                 # raw audio of a chapter begun with the other voice: of no use
-    save_made_with(out_dir, {name: k for name, k in made.items() if same_reading(k, key)})
+    save_made_with(out_dir, {name: k for name, k in made.items() if same_reading(k, key)}, set(trashed))
     REPORT.log(f"Another voice was used before: {len(old)} chapter{'s' if len(old) > 1 else ''} moved to the Trash, "
                "the book is read again from the start.")
     return "Read again with this voice: the chapters made with the previous voice were moved to the Trash.", trashed
@@ -3427,7 +3441,8 @@ def run_book(book: Book, selection: list[int], language: str, args, out_dir: Pat
         # Only this one encoding thread writes the record during a run; a failed encoding records nothing.
         made = load_made_with(out_dir)
         made[target.name] = key
-        save_made_with(out_dir, made)
+        number = target.name.split(" - ", 1)[0]       # "02 - Le fleuve.m4a": chapter 2 is read again
+        save_made_with(out_dir, made, load_read_again(out_dir) - ({int(number)} if number.isdigit() else set()))
 
     def finish_pending(wait: bool = True) -> None:
         """The chapters written so far are said to be finished; an encoding that failed stops the reading now."""
