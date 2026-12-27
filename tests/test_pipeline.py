@@ -428,6 +428,59 @@ def test_m4b_chapter_markers(tmp_path):
     assert "La Maison du quai" in info and "Jeanne Exemple" in info
 
 
+def m4b_tags(path: Path) -> dict[str, str]:
+    """The tags of an audiobook file, from the ffmetadata header ffmpeg reads back."""
+    out = subprocess.run([FFMPEG, "-v", "error", "-i", str(path), "-f", "ffmetadata", "-"],
+                         capture_output=True, text=True, check=True).stdout
+    tags = {}
+    for line in re.split(r"(?<!\\)\n", out.split("[CHAPTER]")[0])[1:]:
+        key, sep, value = line.partition("=")
+        if sep:
+            tags[key] = re.sub(r"\\(.)", r"\1", value, flags=re.S)
+    return tags
+
+
+def test_m4b_tags_carry_series_volume_summary_and_year(tmp_path):
+    files = chapter_files(tmp_path, [0.6, 0.6], ["Un", "Deux"])
+    target = tmp_path / "book.m4b"
+    summary = "Hari Seldon prévoit la chute de l'Empire. " * 12
+    book = b.Book("Fondation et Empire", "Isaac Asimov", "fr", [], series="Fondation", volume="2", summary=summary.strip(), year="1952")
+    b.build_m4b(files, target, book)
+    tags = m4b_tags(target)
+    assert tags["show"] == "Fondation" and tags["grouping"] == "Fondation #2"
+    assert tags["episode_id"] == "2" and tags["track"].split("/")[0] == "2"
+    assert tags["date"] == "1952" and tags["comment"] == summary.strip() and tags["synopsis"] == summary.strip()
+    assert tags["album"] == "Fondation et Empire" and tags["album_artist"] == "Isaac Asimov"
+    assert len(tags["description"]) <= 256 and tags["description"].endswith("…")
+    assert [m["title"] for m in m4b_chapters(target)] == ["Un", "Deux"]
+
+
+def test_m4b_tags_with_special_characters_and_a_fractional_volume(tmp_path):
+    files = chapter_files(tmp_path, [0.6])
+    target = tmp_path / "book.m4b"
+    book = b.Book("T", "A", "fr", [], series="A = B ; C # D", volume="1.5", summary="Un ; deux # trois = quatre \\ fin")
+    b.build_m4b(files, target, book)
+    tags = m4b_tags(target)
+    assert tags["show"] == "A = B ; C # D" and tags["grouping"] == "A = B ; C # D #1.5"
+    assert tags["episode_id"] == "1.5" and "track" not in tags      # trkn holds whole numbers only
+    assert tags["comment"] == "Un ; deux # trois = quatre \\ fin"
+
+
+def test_m4b_tags_of_a_book_without_extras(tmp_path):
+    files = chapter_files(tmp_path, [0.6])
+    target = tmp_path / "book.m4b"
+    b.build_m4b(files, target, book_named())
+    tags = m4b_tags(target)
+    assert not {"show", "grouping", "date", "comment", "episode_id"} & set(tags)
+    assert (tags["title"], tags["artist"], tags["album"]) == ("La Maison du quai", "Jeanne Exemple", "La Maison du quai")
+    assert set(b.book_tags(book_named())) == {"title", "artist", "album_artist", "album", "genre"}
+
+
+def test_book_tags_short_description():
+    tags = b.book_tags(b.Book("T", "A", "fr", [], summary="x" * 600))
+    assert len(tags["description"]) <= 256 and tags["comment"] == "x" * 600
+
+
 def test_m4b_titles_with_special_characters(tmp_path):
     titles = ["A = B ; C # D", "Back\\slash", "Été « déjà » — l'été", "100 % #1"]
     files = chapter_files(tmp_path, [0.6] * len(titles), titles)

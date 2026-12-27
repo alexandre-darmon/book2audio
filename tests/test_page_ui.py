@@ -235,6 +235,7 @@ SCRIPT_TEXTS = [
     "4 chapters, 2.5 h of audio.", "1 chapter, 12 min of audio.", " About 3 h to create on this Mac with this model.",
     " Its speed on this Mac is not known yet: run a comparison to measure it.", " Tick at least one chapter.",
     ", French according to the book", "Jeanne Exemple, saved in ~/Audiobooks/La Maison du quai",
+    "Series: Fondation, volume 2", "Series: Fondation",
     # the reading panel
     "Working", "Stopped on an error", "Show details", "Hide details", "Book 2 of 3", "Getting ready", "Preview",
     "Comparing models", "Creating voice samples", "Creating a voice sample", "finishing", "estimating the time left...",
@@ -267,6 +268,13 @@ def test_text_written_by_the_script_is_french():
                                   "Create and play the sample of Marie", "Creating the sample of Marie"])
 def test_button_labels_are_french(text):
     assert not still_english(text, label=True)
+
+
+@needs_node
+def test_the_series_is_said_in_french():
+    assert fr("Series: Fondation, volume 1.5") == "Série : Fondation, tome 1,5"
+    assert fr("Series: Le Volume, volume 2") == "Série : Le Volume, tome 2"
+    assert fr("Series: Fondation") == "Série : Fondation"
 
 
 @needs_node
@@ -522,10 +530,29 @@ def test_two_books_with_the_same_title_show_two_folders(server, tmp_path):
             tabs = page.locator("#tabs button")
             expect(page.locator("#tabs button:not([disabled])")).to_have_count(2, timeout=20000)
             expect(page.locator("#meta")).to_have_text("Anne A, enregistré dans ~/Audiobooks/Tome 1")
+            expect(page.locator("#series")).to_be_hidden()            # a PDF has no series
             tabs.nth(1).click()
             expect(page.locator("#meta")).to_have_text("Bruno B, enregistré dans ~/Audiobooks/Tome 1 - Bruno B")
         finally:
             browser.close()
+
+def test_the_series_shows_under_the_title(server, tmp_path):
+    from test_server import epub_bytes
+    sync_api = playwright_api()
+    path = tmp_path / "fondation.epub"
+    path.write_bytes(epub_bytes(title="Fondation et Empire", extra_meta='<meta name="calibre:series" content="Fondation"/>'
+                                                                      '<meta name="calibre:series_index" content="2.0"/>'))
+    with sync_api.sync_playwright() as p:
+        browser = launch_browser(p)
+        try:
+            page = browser.new_context(locale="fr-FR").new_page()
+            page.goto(server[0])
+            page.set_input_files("#file", [str(path)])
+            sync_api.expect(page.locator("#series")).to_have_text("Série : Fondation, tome 2", timeout=20000)
+            sync_api.expect(page.locator("#title")).to_have_text("Fondation et Empire")
+        finally:
+            browser.close()
+
 
 def test_chapters_made_with_another_voice_are_read_again(server, tmp_path):
     import pdf_fixtures

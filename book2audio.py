@@ -28,6 +28,7 @@ import ctypes
 import errno
 import hashlib
 import json
+import math
 import os
 import posixpath
 import queue
@@ -42,7 +43,7 @@ import webbrowser
 import xml.etree.ElementTree as ET
 import zipfile
 from contextlib import contextmanager
-from html import unescape
+from html import escape, unescape
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -110,6 +111,10 @@ class Book:
     cover: bytes = b""          # the cover image found inside the ebook, if any
     cover_ext: str = ""
     key: str = ""               # a hash of the book file: tells apart two books with the same title
+    series: str = ""            # from the ebook, written into the .m4b tags
+    volume: str = ""            # its number in the series: "2", or "1.5"
+    summary: str = ""
+    year: str = ""
 
 
 BLOCKS = ["p", "div", "h1", "h2", "h3", "h4", "h5", "h6", "li", "blockquote",
@@ -518,13 +523,81 @@ def _toc_labels(z: zipfile.ZipFile, manifest: list[dict], base: str) -> dict[str
     return labels
 
 
+def _volume(text: str) -> str:
+    """A series index as players show it: "2.0" is "2"; nonsense or a placeholder gives ""."""
+    try:
+        v = float(text.strip().replace(",", "."))
+    except (ValueError, AttributeError):
+        return ""
+    if not math.isfinite(v) or v <= 0 or v > 9999:
+        return ""
+    return str(int(v)) if v == int(v) else f"{v:g}"
+
+
+def _year(dates: list[tuple[str, str]]) -> str:
+    """The year the book came out. A modification or creation date is the file's, not the book's;
+    Calibre writes 0101-01-01 when it does not know, which no pattern below matches."""
+    order = [t for e, t in dates if e == "publication"] + [t for e, t in dates if not e]
+    for text in order:
+        found = re.search(r"\b(1[5-9]\d\d|20\d\d)\b", text)
+        if found and int(found.group(1)) <= time.localtime().tm_year + 1:
+            return found.group(1)
+    return ""
+
+
+def _summary(text: str) -> str:
+    """Calibre keeps the description as HTML, sometimes pages long: plain text, cut at about 4000 characters."""
+    text = re.sub(r"</?(?:p|div|br|li|h\d|tr|td)\b[^>]*>", " ", text, flags=re.I)   # blocks part words; <b> or <i> do not
+    text = _clean(unescape(re.sub(r"<[^>]+>", "", text)))
+    return _cut(text, 4000) if len(text) > 4000 else text
+
+
+def _cut(text: str, size: int) -> str:
+    """At most size characters and "…", cut at a word when there is one."""
+    at = text.rfind(" ", 0, size)
+    return text[:at if at > 0 else size].rstrip(" ,;:") + "…"
+
+
+def book_metadata(opf: ET.Element | None, raw: str) -> dict[str, str]:
+    """Series, volume, summary and year from an ebook's OPF. raw is the same OPF as text, for what
+    KindleUnpack leaves inside an XML comment. A missing field is ""; never raises."""
+    empty = {"series": "", "volume": "", "summary": "", "year": ""}
+    if opf is None:
+        return empty
+    try:
+        metas = opf.findall(".//{*}metadata/{*}meta")
+        named = {m.get("name"): m.get("content") or "" for m in metas if m.get("name")}
+        series, volume = named.get("calibre:series", ""), named.get("calibre:series_index", "")
+        if not series.strip():                       # EPUB 3: a collection, refined as a series
+            refines = lambda i, p: next(((m.text or "").strip() for m in metas
+                                         if m.get("refines") == "#" + i and m.get("property") == p), "")
+            for m in metas:
+                if m.get("property") == "belongs-to-collection" and (m.text or "").strip() \
+                        and refines(m.get("id", ""), "collection-type") in ("", "series"):
+                    series, volume = m.text, refines(m.get("id", ""), "group-position")
+                    break
+        if not series.strip():                       # Calibre's data that KindleUnpack keeps in a comment
+            found = lambda n: re.search(rf'<meta\b(?=[^>]*\bname="{n}")[^>]*\bcontent="([^"]*)"', raw)
+            series = unescape(found("calibre:series").group(1)) if found("calibre:series") else ""
+            volume = unescape(found("calibre:series_index").group(1)) if found("calibre:series_index") else ""
+        series = _clean(series)
+        description = opf.find(".//{*}metadata/{*}description")
+        dates = [(d.get("{http://www.idpf.org/2007/opf}event") or d.get("event") or "", d.text or "")
+                 for d in opf.findall(".//{*}metadata/{*}date")]
+        return {"series": series, "volume": _volume(volume) if series else "",   # Calibre gives every book index 1.0
+                "summary": _summary(description.text or "") if description is not None else "", "year": _year(dates)}
+    except (ValueError, AttributeError, TypeError):
+        return empty
+
+
 def read_epub(path: Path, min_chars: int = 500) -> Book:
     with zipfile.ZipFile(path) as z:
         if "META-INF/encryption.xml" in z.namelist() and b"EncryptedData" in z.read("META-INF/encryption.xml"):
             print("Warning: this EPUB contains encrypted parts (DRM?). Text may be unreadable.", file=sys.stderr)
         container = ET.fromstring(z.read("META-INF/container.xml"))
         opf_path = container.find(".//{*}rootfile").get("full-path")
-        opf = ET.fromstring(z.read(opf_path))
+        raw_opf = z.read(opf_path)
+        opf = ET.fromstring(raw_opf)
         base = posixpath.dirname(opf_path)
 
         def meta(name: str, default: str) -> str:
@@ -628,7 +701,8 @@ def read_epub(path: Path, min_chars: int = 500) -> Book:
 
     _drop_page_numbers(chapters)
     chapters = keep_chapters(chapters, min_chars)
-    return Book(meta("title", path.stem), meta("creator", ""), meta("language", "en").lower(), chapters, cover, cover_ext)
+    return Book(meta("title", path.stem), meta("creator", ""), meta("language", "en").lower(), chapters, cover, cover_ext,
+                **book_metadata(opf, raw_opf.decode("utf-8", "replace")))
 
 
 def html_to_epub(html: Path, out: Path, fallback_title: str) -> None:
@@ -685,6 +759,11 @@ def html_to_epub(html: Path, out: Path, fallback_title: str) -> None:
             pieces.append((titles.get(start, ""), part))
     names = [f"part{i:04d}.xhtml" for i in range(1, len(pieces) + 1)]
     esc = lambda t: t.replace("&", "&amp;").replace("<", "&lt;")
+    extra = "".join(f"<dc:{name}>{esc(field(name))}</dc:{name}>" for name in ("description", "date") if field(name))
+    for name in ("calibre:series", "calibre:series_index"):      # kept for the audiobook's tags
+        found = re.search(rf'<meta\b(?=[^>]*\bname="{name}")[^>]*\bcontent="([^"]*)"', meta)
+        if found:
+            extra += f'<meta name="{name}" content="{escape(unescape(found.group(1)), quote=True)}"/>'
     cover = re.search(r'<meta name="cover" content="([^"]+)"', meta)
     cover = re.search(rf'<item[^>]*id="{re.escape(cover.group(1))}"[^>]*href="([^"]+)"', meta) if cover else None
     cover_file = html.parent / cover.group(1) if cover else None
@@ -700,7 +779,7 @@ def html_to_epub(html: Path, out: Path, fallback_title: str) -> None:
         z.writestr("book.opf", '<?xml version="1.0" encoding="utf-8"?><package xmlns="http://www.idpf.org/2007/opf" version="2.0">'
                    '<metadata xmlns:dc="http://purl.org/dc/elements/1.1/">'
                    f'<dc:title>{esc(field("title", fallback_title))}</dc:title><dc:creator>{esc(field("creator"))}</dc:creator>'
-                   f'<dc:language>{esc(field("language", "en"))}</dc:language></metadata><manifest>'
+                   f'<dc:language>{esc(field("language", "en"))}</dc:language>{extra}</metadata><manifest>'
                    '<item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>' + cover_item
                    + "".join(f'<item id="p{i}" href="{n}" media-type="application/xhtml+xml"/>' for i, n in enumerate(names))
                    + '</manifest><spine toc="ncx">' + "".join(f'<itemref idref="p{i}"/>' for i in range(len(names))) + "</spine></package>")
@@ -1936,13 +2015,28 @@ def keep_awake():
             proc.terminate()
 
 
+def book_tags(book: Book) -> dict[str, str]:
+    """The audiobook's tags. ffmpeg's mp4 writer drops keys it does not know ("series"), so the series goes
+    into the standard ones players read: show, grouping "Name #2" and episode_id. The album stays the
+    title: a series there would merge the volumes into one album."""
+    tags = {"title": book.title, "artist": book.author, "album_artist": book.author, "album": book.title,
+            "genre": "Audiobook", "date": book.year}
+    if book.series:
+        tags.update(show=book.series, grouping=f"{book.series} #{book.volume}" if book.volume else book.series,
+                    episode_id=book.volume, track=book.volume if book.volume.isdigit() else "")   # trkn holds whole numbers only
+    if book.summary:
+        short = book.summary if len(book.summary) <= 255 else _cut(book.summary, 255)
+        tags.update(comment=book.summary, description=short, synopsis=book.summary)   # desc is limited to 255 characters
+    return {k: v for k, v in tags.items() if v}
+
+
 def build_m4b(files: list[tuple[str, Path]], target: Path, book: Book, cover: Path | None = None) -> None:
     """Join the chapter files into one audiobook file with chapter markers."""
     def esc(s: str) -> str:
         return re.sub(r"([=;#\\\n])", r"\\\1", s)
 
     tmp_target = target.with_name(".tmp-" + target.name)   # a good file is only replaced by a complete one
-    meta = [";FFMETADATA1", f"title={esc(book.title)}", f"artist={esc(book.author)}", f"album={esc(book.title)}", "genre=Audiobook"]
+    meta = [";FFMETADATA1", *(f"{k}={esc(v)}" for k, v in book_tags(book).items())]
     start = 0
     with tempfile.TemporaryDirectory() as tmp:
         listing = Path(tmp) / "list.txt"
@@ -3158,7 +3252,8 @@ def run_book(book: Book, selection: list[int], language: str, args, out_dir: Pat
                 finish_pending()
                 pending.append((n, encoder.submit(encode_timed, pcm, rate, chapter_target(out_dir, n, chapter, fmt),
                                                   {"title": chapter.title, "album": book.title, "artist": book.author,
-                                                   "track": str(n), "genre": "Audiobook"})))
+                                                   "track": str(n), "genre": "Audiobook", "date": book.year,
+                                                   "album_artist": book.author})))
             finish_pending()
         except (Stopped, KeyboardInterrupt):
             settle()                                 # the chapter read just before is still written
@@ -3299,6 +3394,8 @@ def main(argv: list[str] | None = None) -> int:
     language = (args.lang or book.language or "en").lower()
     total_chars = sum(book.chapters[n - 1].chars for n in selection)
     print(f"{book.title}" + (f", {book.author}" if book.author else "") + f"  [{language}]")
+    if book.series:
+        print(f"Series: {book.series}" + (f", volume {book.volume}" if book.volume else ""))
     for n, c in enumerate(book.chapters, 1):
         mark = " " if n in selection else "-"
         print(f" {mark}{n:3d}. {c.title[:70]:70s} ~{c.chars / 900:4.0f} min")   # ~900 characters per minute read aloud
@@ -3426,7 +3523,7 @@ PAGE = r"""<!doctype html>
   /* The book being set up */
   .book-head { display:flex; justify-content:space-between; gap:16px; align-items:flex-start; }
   .book-head > div { min-width:0; }
-  #meta { color:var(--soft); font-size:13px; margin-top:2px; }
+  #meta, #series { color:var(--soft); font-size:13px; margin-top:2px; }
   .settings { display:grid; grid-template-columns:minmax(0, 1fr) minmax(0, 1.5fr); gap:12px; margin-top:18px; align-items:end; }
   .vhead { display:flex; gap:4px 14px; align-items:baseline; flex-wrap:wrap; margin-top:14px; font-size:12px; color:var(--soft); }
   .vhead a { margin-left:auto; font-size:13px; }
@@ -3564,7 +3661,7 @@ PAGE = r"""<!doctype html>
     <div id="tabs" role="tablist" aria-label="Books to set up" class="hide"></div>
     <p id="tabnote" class="hide"></p>
     <div class="book-head">
-      <div class="with-cover"><img id="bookcover" class="cover hide" alt=""><span id="bookph" class="cover ph" aria-hidden="true"><svg viewBox="0 0 64 64" width="30" height="30"><path d="M13 30 V34 M22 26 V38 M42 26 V38 M51 30 V34" fill="none" stroke="var(--glyph)" stroke-width="6" stroke-linecap="square"/><rect x="28" y="20" width="8" height="24" fill="#8C52EE"/></svg></span><div><h2 id="title"></h2><div id="meta"></div></div></div>
+      <div class="with-cover"><img id="bookcover" class="cover hide" alt=""><span id="bookph" class="cover ph" aria-hidden="true"><svg viewBox="0 0 64 64" width="30" height="30"><path d="M13 30 V34 M22 26 V38 M42 26 V38 M51 30 V34" fill="none" stroke="var(--glyph)" stroke-width="6" stroke-linecap="square"/><rect x="28" y="20" width="8" height="24" fill="#8C52EE"/></svg></span><div><h2 id="title"></h2><div id="series" class="hide"></div><div id="meta"></div></div></div>
       <button id="closebook" class="quiet" aria-label="Close this book">Close</button>
     </div>
     <div id="plan"><div><span>Language</span><b id="planlang"></b></div><div><span>Voice</span><b id="planvoice"></b></div><div><span>Model</span><b id="planmodel"></b></div><a id="change" aria-expanded="false" aria-controls="opts">Change</a></div>
@@ -3751,6 +3848,7 @@ const RULES = [
   [/^([\d.]+)x real time: (\d+) s of audio in (\d+) s$/, (m, x, a, c) => `${num(x)}x le temps réel : ${a} s d'audio en ${c} s`],
   [/^on (.+), (\d+) GB$/, (m, chip, gb) => `sur ${chip}, ${gb} Go`],
   [/^This recording lasts (\d+) seconds\. 10 to 20 seconds of speech work best\.$/, (m, n) => `Cet enregistrement dure ${n} secondes. 10 à 20 secondes de parole donnent le meilleur résultat.`],
+  [/^Series: (.+?)(?:, volume ([\d.]+))?$/s, (m, s, v) => `Série : ${s}` + (v ? `, tome ${num(v)}` : "")],
   [/^([A-Za-z ]+(?:, [A-Za-z ]+)+)$/, (m, list) => { const parts = list.split(", "); return parts.every(p => NOTES[p]) ? parts.map(p => NOTES[p]).join(", ") : m; }],
 ];
 function french(s, label) {                          // label: the text is a button's spoken label, not text on the page
@@ -3930,6 +4028,8 @@ function markDone() {
 function showBook(b) {
   book = b; $("err").textContent = "";
   $("title").textContent = b.title; $("meta").textContent = [b.author, b.out].filter(Boolean).join(", saved in ");
+  const s = b.series ? `Series: ${b.series}` + (b.volume ? `, volume ${b.volume}` : "") : "";
+  $("series").textContent = s; $("series").classList.toggle("hide", !s);
   $("lang").innerHTML = "";
   const short = b.language.slice(0, 2);
   Object.entries(b.catalog.languages).forEach(([code, name]) => { const o = document.createElement("option"); o.value = code; o.textContent = name; $("lang").append(o); });
@@ -4555,7 +4655,7 @@ def serve_ui(args, port: int = 8765, open_browser: bool = True) -> int:
                     made = made_by(drafts[draft_id]["out"], book, done)
                     self.reply({"id": draft_id, "title": book.title, "author": book.author, "language": (args.lang or book.language or "en").lower(),
                                 "out": str(drafts[draft_id]["out"]).replace(str(Path.home()), "~"),
-                                "catalog": catalog(), "cover": bool(book.cover),
+                                "catalog": catalog(), "cover": bool(book.cover), "series": book.series, "volume": book.volume,
                                 "chapters": [{"n": n, "title": c.title, "minutes": round(c.chars / 900), "done": n in done,
                                               "made": made.get(n), "skip": n in extra}
                                              for n, c in enumerate(book.chapters, 1)]})

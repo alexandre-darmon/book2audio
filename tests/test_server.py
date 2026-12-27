@@ -28,8 +28,8 @@ PNG = bytes.fromhex("89504e470d0a1a0a0000000d4948445200000001000000010806000000"
 TEXT = "<p>" + "Il était une fois une maison sur le quai, et personne ne savait qui l'habitait. " * 30 + "</p>"
 
 
-def epub_bytes(title="Le Quai", author="Jeanne Exemple", chapters=("Premier", "Second", "Troisième"), cover=True):
-    """A small EPUB in memory, with its cover when asked."""
+def epub_bytes(title="Le Quai", author="Jeanne Exemple", chapters=("Premier", "Second", "Troisième"), cover=True, extra_meta=""):
+    """A small EPUB in memory, with its cover when asked, and extra_meta inside its <metadata>."""
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w") as z:
         z.writestr("mimetype", "application/epub+zip")
@@ -41,7 +41,7 @@ def epub_bytes(title="Le Quai", author="Jeanne Exemple", chapters=("Premier", "S
             z.writestr("cover.png", PNG)
         z.writestr("book.opf", '<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="2.0">'
                    f'<metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>{title}</dc:title><dc:creator>{author}</dc:creator>'
-                   f'<dc:language>fr</dc:language></metadata><manifest>{items}</manifest><spine>'
+                   f'<dc:language>fr</dc:language>{extra_meta}</metadata><manifest>{items}</manifest><spine>'
                    + "".join(f'<itemref idref="c{i}"/>' for i in range(len(chapters))) + '</spine></package>')
         for i, name in enumerate(chapters):
             z.writestr(f"c{i}.xhtml", f"<html><body><h1>{name}</h1>{TEXT}</body></html>")
@@ -261,6 +261,17 @@ def test_a_broken_file_gives_a_clear_error_and_the_server_lives_on(app, name, da
     assert status == 400 and name in reply["error"], reply
     assert alive(app["url"])
     open_book(app, "pdf")                                     # and the next book still opens
+
+
+def test_open_tells_the_series_and_volume(app):
+    series = '<meta name="calibre:series" content="Fondation"/><meta name="calibre:series_index" content="2.0"/>'
+    status, reply = call(app["url"], "/open", headers={"X-Name": "fondation.epub", "X-Background": "1"},
+                         raw=epub_bytes(title="Fondation et Empire", extra_meta=series))
+    assert status == 200 and (reply["series"], reply["volume"]) == ("Fondation", "2")
+    plain = call(app["url"], "/open", headers={"X-Name": "quai.epub", "X-Background": "1"}, raw=epub_bytes())[1]
+    assert (plain["series"], plain["volume"]) == ("", "")
+    for draft in (reply, plain):
+        call(app["url"], "/discard", {"id": draft["id"]})
 
 
 def test_broken_epub_says_so(app):
