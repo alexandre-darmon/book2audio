@@ -171,6 +171,7 @@ def test_status_has_what_the_page_reads(app):
         assert key in s, key
     assert isinstance(s["queue"], list) and isinstance(s["lines"], list) and isinstance(s["boot"], str)
     assert {"chip", "memory_gb"} <= set(s["machine"])
+    assert s["speeds"] and all(v > 0 for v in s["speeds"].values())
     # the page tells a restart from the boot value: it must not change between two looks
     assert call(app["url"], "/status")[1]["boot"] == s["boot"]
 
@@ -213,6 +214,9 @@ def test_open_a_pdf(app):
         assert {"n", "title", "minutes", "done", "skip"} <= set(c) and c["done"] is False
     assert book["out"].startswith("~")                     # the home folder is not spelled out on the page
     assert "languages" in book["catalog"] and "voices" in book["catalog"]
+    # the order the page goes through for a faster model: the recommended one is in it
+    assert isinstance(book["catalog"]["order"]["fr"], list)
+    assert book["catalog"]["recommended"]["fr"] in book["catalog"]["order"]["fr"]
 
 
 def test_open_an_epub_with_its_cover(app):
@@ -1168,7 +1172,7 @@ def test_status_gives_the_time_for_the_waiting_queue(app, monkeypatch):
         assert abs(call(url, "/status")[1]["queue_left"] - expected) < 0.01
         call(url, "/queue/remove", {"id": two["id"]})
         assert abs(call(url, "/status")[1]["queue_left"] - (7 + sum(one["sizes"]) / 15 / 2.0)) < 0.01
-        queue_book(app, "Sans vitesse", [1], model="kokoro")    # never measured on this Mac: no time rather than a wrong one
+        queue_book(app, "Sans vitesse", [1], model="kyutai")    # never measured anywhere: no time rather than a wrong one
         assert call(url, "/status")[1]["queue_left"] is None
         clear_queue(url)
         assert call(url, "/status")[1]["queue_left"] is None

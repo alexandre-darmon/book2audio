@@ -99,6 +99,8 @@ On a MacBook Pro M1 with 8 GB, the smallest Mac it was tried on, book2audio pick
 
 Below 1x, a book takes longer to create than to listen to: a 10 hour French book needs 13 to 17 hours on that Mac, so let it run overnight. It can be stopped and resumed. Kyutai TTS is not measured yet.
 
+The page uses these speeds for its estimate under the chapters: the M1 figures on a Mac with 8 GB, the M6 figures above that. Every reading longer than two minutes, and every comparison, measures this Mac and moves its speed halfway towards the new figure, so one slow night does not spoil it (`~/Audiobooks/.speeds.json`). When the book should take more than 10 hours, the page says so and, if no chapter is made yet, offers the best model that would finish it in one night, with its own time. It never switches by itself: the model it recommends reads better.
+
 Run it on your own Mac:
 
 ```bash

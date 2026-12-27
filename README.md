@@ -42,7 +42,7 @@ Leave "Also send it to my iPhone (iCloud Drive)" ticked. The audiobook appears i
 ## Good to know
 
 - **Languages.** French and English are the ones tested. Nine others are offered: Spanish, German, Italian, Portuguese, Dutch, Hindi, Arabic, Japanese and Chinese.
-- **Speed.** On a MacBook Pro M6 with 32 GB, a French book is created 2.7 times faster than it is listened to. On a MacBook Pro M1 with 8 GB, it takes longer than listening: let it run overnight.
+- **Speed.** On a MacBook Pro M6 with 32 GB, a French book is created 2.7 times faster than it is listened to. On a MacBook Pro M1 with 8 GB, it takes longer than listening: let it run overnight. The page shows how long the book should take on your Mac before it starts; when that is more than a night, it offers a faster model with its own time, in one click.
 - **Voices.** Click "Change" to hear each voice and pick another one, or to record your own (experimental).
 - **Interface.** In French when your browser is in French, in English otherwise.
 - **Queue time.** Under the queue, how long the books waiting should take, and when the whole queue should be done.

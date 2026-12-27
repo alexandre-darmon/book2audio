@@ -150,3 +150,32 @@ def test_web_report_measures_the_pace_of_this_run():
     tracker.add(10_000)
     report.progress(1, 4, 0.1, tracker)
     assert 95 <= report.pace <= 100                   # characters a second
+
+
+SMALL = {"chip": "Apple M1", "memory_gb": 8, "cores": 8, "apple_silicon": True}
+BIG = {"chip": "Apple M6", "memory_gb": 32, "cores": 12, "apple_silicon": True}
+
+
+def test_a_small_mac_starts_from_its_own_speeds(tmp_path, monkeypatch):
+    monkeypatch.setattr(b, "SPEEDS_FILE", tmp_path / "speeds.json")
+    small, big = b.load_speeds(SMALL), b.load_speeds(BIG)
+    assert small["pocket"] == 0.7 and small["kokoro"] == 2.4      # an 8 GB Mac: about 7 times slower than the M6
+    assert big["pocket"] == 5.4 and big["kokoro"] == 2.4          # Kokoro is known everywhere, from the 8 GB measure
+    (tmp_path / "speeds.json").write_text(json.dumps({"pocket": 1.3}))
+    assert b.load_speeds(SMALL)["pocket"] == 1.3                    # a measure on this Mac wins
+    assert b.load_speeds(BIG)["pocket"] == 1.3
+
+
+def test_a_bad_night_does_not_spoil_the_speed(tmp_path, monkeypatch):
+    monkeypatch.setattr(b, "SPEEDS_FILE", tmp_path / "speeds.json")
+    b.save_speed("pocket", 1.0)                                     # the first measure replaces the starting value
+    assert b.load_speeds(BIG)["pocket"] == 1.0
+    b.save_speed("pocket", 0.2)                                     # the Mac slept: halfway only
+    assert b.load_speeds(BIG)["pocket"] == 0.6
+
+
+def test_recommend_gives_its_order(tmp_path, monkeypatch):
+    monkeypatch.setattr(b, "SPEEDS_FILE", tmp_path / "speeds.json")
+    r = b.recommend("fr", SMALL)
+    assert r["recommended"] == "pocket"
+    assert r["order"][0] == "voxtral-4bit" and "kokoro" in r["order"] and "clone" not in r["order"]

@@ -238,6 +238,8 @@ SCRIPT_TEXTS = [
     "Another voice was used before: 1 chapter moved to the Trash, the book is read again from the start.",
     "4 chapters, 2.5 h of audio.", "1 chapter, 12 min of audio.", " About 3 h to create on this Mac with this model.",
     " Its speed on this Mac is not known yet: run a comparison to measure it.", " Tick at least one chapter.",
+    " That is more than a night.", "Read with Fast (Kokoro) instead: about 4.2 h.",
+    " It carries on over the next nights: stop it in the morning and start it again in the evening, it resumes where it was.",
     ", French according to the book", "Jeanne Exemple, saved in ~/Audiobooks/La Maison du quai",
     "Series: Fondation, volume 2", "Series: Fondation",
     # the reading panel
@@ -313,6 +315,12 @@ def test_the_time_of_the_whole_queue_is_french():
     assert fr("Whole queue: about 60 h 00 min left (done in 3 days)") == "Toute la file : encore environ 60 h 00 min (fin dans 3 jours)"
     assert fr("1 book waiting, about 45 min of reading") == "1 livre en attente, environ 45 min de lecture"
     assert fr("3 books waiting, about 5 h 20 min of reading") == "3 livres en attente, environ 5 h 20 min de lecture"
+
+
+@needs_node
+def test_the_quicker_model_is_french():
+    assert fr("Read with Fast (Kokoro) instead: about 4.2 h.") == "Lire avec Rapide (Kokoro) à la place : environ 4,2 h."
+    assert fr(" That is more than a night.") == " C'est plus d'une nuit."
 
 
 @needs_node
@@ -765,6 +773,52 @@ def test_a_finished_book_plays_in_the_page(server, tmp_path, monkeypatch):
             # the book removed from the queue: its player goes with it
             page.locator("#qlist .q .rm").click()
             expect(page.locator("#listen")).to_be_hidden()
+            assert not errors, errors
+        finally:
+            browser.close()
+
+
+def test_a_book_longer_than_a_night_offers_a_quicker_model(server, tmp_path, monkeypatch):
+    import pdf_fixtures
+    sync_api = playwright_api()
+    url = server[0]
+    # an 8 GB Mac where only Kokoro is fast: whatever the length of the book, Pocket and Voxtral take more than a night
+    monkeypatch.setattr(b, "_machine", {"chip": "Apple M1", "memory_gb": 8, "cores": 8, "apple_silicon": True})
+    speeds = tmp_path / "speeds.json"
+    speeds.write_text(json.dumps({"voxtral-4bit": 0.001, "voxtral": 0.001, "pocket": 0.001, "kokoro": 1000}))
+    monkeypatch.setattr(b, "SPEEDS_FILE", speeds)
+    path = tmp_path / "nuit.pdf"
+    pdf_fixtures.make(str(path), outline=True, title="Nuit")
+    with sync_api.sync_playwright() as p:
+        browser = launch_browser(p)
+        try:
+            page = browser.new_context(locale="fr-FR").new_page()
+            errors = []
+            page.on("pageerror", lambda e: errors.append(str(e)))
+            page.goto(url)
+            expect = sync_api.expect
+            page.wait_for_function("Object.keys(speeds).length > 0")
+            page.set_input_files("#file", [str(path)])
+            expect(page.locator("#title")).to_have_text("Nuit", timeout=20000)
+            page.locator("#change").click()
+            page.select_option("#lang", "fr")
+            expect(page.locator("#planmodel")).to_contain_text("Pocket")       # the recommended model stays the default
+            summary = page.locator("#summary")
+            expect(summary).to_contain_text("C'est plus d'une nuit.")
+            offer = summary.locator("button")
+            expect(offer).to_contain_text("Lire avec Rapide (Kokoro) à la place : environ")
+            offer.click()
+            assert page.locator("#model").input_value() == "kokoro"
+            expect(page.locator("#planmodel")).to_contain_text("Kokoro")
+            expect(summary.locator("button")).to_have_count(0)
+            expect(summary).not_to_contain_text("plus d'une nuit")
+
+            # a chapter already made: no offer, one book stays in one voice
+            page.select_option("#model", "pocket")
+            expect(summary.locator("button")).to_have_count(1)
+            page.evaluate("book.chapters[0].done = true; countSelected()")
+            expect(summary.locator("button")).to_have_count(0)
+            expect(summary).to_contain_text("nuits suivantes")
             assert not errors, errors
         finally:
             browser.close()

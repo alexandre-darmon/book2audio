@@ -2399,14 +2399,20 @@ def make_synth(args, language: str):
 # How fast each model reads, in "times real time". The starting values were measured on a
 # MacBook Pro M6; each real run on this machine replaces them, so estimates become its own.
 DEFAULT_SPEEDS = {"voxtral": 1.05, "voxtral-4bit": 2.7, "pocket": 5.4}
+# Measured on a MacBook Pro M1 with 8 GB, about 7 times slower for Pocket: an 8 GB Mac starts from
+# these, so that its first estimate is not a night too short. Kokoro has only this measure.
+SMALL_MAC_SPEEDS = {"pocket": 0.7, "voxtral-4bit": 0.4, "kokoro": 2.4, "voxtral": 0.3}
 SPEEDS_FILE = Path.home() / "Audiobooks" / ".speeds.json"
 
 
-def load_speeds() -> dict:
+def load_speeds(machine: dict | None = None) -> dict:
+    machine = machine or machine_info()
+    small = 0 < machine.get("memory_gb", 0) <= 8         # memory as a rough sign of an entry-level chip
+    base = dict(SMALL_MAC_SPEEDS) if small else {**SMALL_MAC_SPEEDS, **DEFAULT_SPEEDS}
     try:
-        return {**DEFAULT_SPEEDS, **json.loads(SPEEDS_FILE.read_text())}
+        return {**base, **json.loads(SPEEDS_FILE.read_text())}
     except (OSError, ValueError):
-        return dict(DEFAULT_SPEEDS)
+        return base
 
 
 def save_speed(model: str, speed: float) -> None:
@@ -2414,7 +2420,9 @@ def save_speed(model: str, speed: float) -> None:
         known = json.loads(SPEEDS_FILE.read_text())
     except (OSError, ValueError):
         known = {}
-    known[model] = round(speed, 2)
+    # halfway from the last measure: one night where the Mac slept does not ruin the estimate
+    before = known.get(model)
+    known[model] = round((before + speed) / 2 if isinstance(before, (int, float)) and before > 0 else speed, 2)
     try:
         SPEEDS_FILE.parent.mkdir(parents=True, exist_ok=True)
         SPEEDS_FILE.write_text(json.dumps(known))
@@ -2961,7 +2969,7 @@ def recommend(language: str, machine: dict | None = None) -> dict:
     """Which models suit this machine for this language, and the one to pick."""
     machine = machine or machine_info()
     short = language.split("-")[0]
-    speeds = load_speeds()
+    speeds = load_speeds(machine)
     rows = []
     for model, spec in MODELS.items():
         fit = model_fit(model, machine)
@@ -2972,7 +2980,7 @@ def recommend(language: str, machine: dict | None = None) -> dict:
     usable = {r["model"]: r for r in rows if r["speaks"]}
     best = next((m for m in order if m in usable and usable[m]["fit"] == "fits"), None) \
         or next((m for m in order if m in usable and usable[m]["fit"] == "tight"), None) or "pocket"
-    return {"chip": machine["chip"], "memory_gb": machine["memory_gb"], "models": rows, "recommended": best}
+    return {"chip": machine["chip"], "memory_gb": machine["memory_gb"], "models": rows, "recommended": best, "order": order}
 
 
 def print_check(language: str) -> None:
@@ -3928,6 +3936,9 @@ const WORDS = { ...MODELS_FR,
   "Some chapters were made with another voice. With this voice the book is read again, and the old chapters go to the Trash.":"Certains chapitres ont été faits avec une autre voix. Avec cette voix, le livre est relu et les anciens chapitres vont à la corbeille.",
   "Read again with this voice: the chapters made with the previous voice were moved to the Trash.":"Relu avec cette voix : les chapitres faits avec la voix précédente ont été mis à la corbeille.",
   "Its speed on this Mac is not known yet: run a comparison to measure it.":"Sa vitesse sur ce Mac n'est pas encore connue : lancez une comparaison pour la mesurer.",
+  "That is more than a night.":"C'est plus d'une nuit.",
+  "It carries on over the next nights: stop it in the morning and start it again in the evening, it resumes where it was.":
+    "La lecture continue les nuits suivantes : arrêtez-la le matin et relancez-la le soir, elle reprend là où elle en était.",
   "Tick at least one chapter.":"Cochez au moins un chapitre.", "Add a voice first: this model reads with a voice you give it.":"Ajoutez d'abord une voix : ce modèle lit avec une voix que vous lui donnez.",
   "Also send it to my iPhone (iCloud Drive)":"L'envoyer aussi sur mon iPhone (iCloud Drive)", "What does this do?":"À quoi ça sert ?",
   "When the book is finished, its audiobook file (.m4b) is copied to iCloud Drive, in a folder named Audiobooks. From there it appears on your iPhone and your other Apple devices: open the Files app, then iCloud Drive, then Audiobooks. The original stays on this Mac.":
@@ -3988,6 +3999,7 @@ const RULES = [
   [/^(.*), saved in (~?\/.*)$/, (m, who, where) => `${who}, enregistré dans ${where}`],
   [/^(\d+) chapters?, (.+) of audio\.$/, (m, n, d) => `${n} chapitre${n === "1" ? "" : "s"}, ${num(d)} d'audio.`],
   [/^About (.+) to create on this Mac with this model\.$/, (m, d) => `Environ ${num(d)} à créer sur ce Mac avec ce modèle.`],
+  [/^Read with (.+) instead: about (.+)\.$/, (m, label, d) => `Lire avec ${MODELS_FR[label] || label} à la place : environ ${num(d)}.`],
   [/^About (.+) left \(done around (.+)\)$/i, (m, d, t) => `Encore environ ${d} (fin vers ${t})`],
   [/^Getting the voice model ready, about (.+)\.\.\.$/, (m, d) => `Préparation du modèle de voix, environ ${d}...`],
   [/^About (.+) for the book \(done around (.+)\)\.$/, (m, d, t) => `Environ ${d} pour le livre (fin vers ${t}).`],
@@ -4074,6 +4086,12 @@ const api = (path, opts) => fetch(path, opts).then(async r => { const j = await 
 const post = (path, data) => api(path, { method:"POST", body:JSON.stringify(data || {}) });
 const fail = e => { $("err").textContent = e.message || e; };
 const dur = h => h < 1 ? `${Math.max(1, Math.round(h * 60))} min` : `${h >= 10 ? Math.round(h) : h.toFixed(1)} h`;
+const NIGHT_HOURS = 10;                                // longer than this, a book does not finish overnight
+function quickerModel(hours) {                        // the best model, in the server's order, that reads the book in one night
+  const c = book.catalog, cur = $("model").value;
+  return ((c.order || {})[$("lang").value] || []).map(m => $("model").querySelector(`option[value="${m}"]`))
+    .find(o => o && !o.disabled && o.value !== cur && speeds[o.value] && hours / speeds[o.value] <= NIGHT_HOURS) || null;
+}
 function toast(text) { $("toast").textContent = text; $("toast").classList.add("on"); clearTimeout(toastTimer); toastTimer = setTimeout(() => $("toast").classList.remove("on"), 2600); }
 
 const ICON = { play:'<svg viewBox="0 0 12 12" width="11" height="11" aria-hidden="true"><path d="M3 1.5v9l7.5-4.5z" fill="currentColor"/></svg>',
@@ -4195,8 +4213,18 @@ function countSelected() {
   $("summary").innerHTML = "";
   const b = document.createElement("b"); b.textContent = `${boxes.length} chapter${boxes.length === 1 ? "" : "s"}, ${dur(hours)} of audio.`;
   $("summary").append(b, boxes.length ? (speed ? ` About ${dur(hours / speed)} to create on this Mac with this model.` : " Its speed on this Mac is not known yet: run a comparison to measure it.") : " Tick at least one chapter.");
+  if (boxes.length && speed && hours / speed > NIGHT_HOURS) nightTooShort(hours);
   $("add").disabled = !boxes.length;
   return boxes.map(b => +b.value);
+}
+function nightTooShort(hours) {                       // offer a faster model; never switch by itself: the chosen one reads better
+  $("summary").append(" That is more than a night.");
+  const o = !book.chapters.some(c => c.done) && quickerModel(hours);     // chapters already made: one book, one voice
+  if (!o) return $("summary").append(" It carries on over the next nights: stop it in the morning and start it again in the evening, it resumes where it was.");
+  const btn = Object.assign(document.createElement("button"), { type:"button", className:"quiet",
+    textContent:`Read with ${o.dataset.label} instead: about ${dur(hours / speeds[o.value])}.` });
+  btn.onclick = () => { $("model").value = o.value; fillVoices(); countSelected(); showPlan(); };
+  $("summary").append(" ", btn);
 }
 // A chapter made with another voice, model or language is not done for the one chosen: the book is read again with it.
 const sameReading = m => !m || (m.model === $("model").value && m.voice === $("voice").value && m.lang.split("-")[0] === $("lang").value);
@@ -4880,10 +4908,13 @@ def serve_ui(args, port: int = 8765, open_browser: bool = True) -> int:
 
     def catalog() -> dict:
         """For the page: which models speak which language on this Mac, and the one to pick for each."""
+        picks = {code: recommend(code) for code in LANGUAGES}
         return {"languages": LANGUAGES,
                 "speaks": {m: v["langs"].split() for m, v in MODELS.items()},
                 "fits": {m: model_fit(m) for m in MODELS},
-                "recommended": {code: recommend(code)["recommended"] for code in LANGUAGES},
+                "recommended": {code: r["recommended"] for code, r in picks.items()},
+                # best first: the page offers the first model fast enough for one night
+                "order": {code: r["order"] for code, r in picks.items()},
                 "icloud": ICLOUD.exists(),             # no iCloud Drive on this Mac: the page does not offer the copy
                 "voices": {m: {code: [{"id": v, "name": name, "note": note, "stem": voice_stem(m, code, v)} for v, name, note in rows]
                                for code, rows in by_lang.items()} for m, by_lang in VOICE_CATALOG.items()}}
