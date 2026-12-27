@@ -160,7 +160,7 @@ def test_a_small_mac_starts_from_its_own_speeds(tmp_path, monkeypatch):
     monkeypatch.setattr(b, "SPEEDS_FILE", tmp_path / "speeds.json")
     small, big = b.load_speeds(SMALL), b.load_speeds(BIG)
     assert small["pocket"] == 0.7 and small["kokoro"] == 2.4      # an 8 GB Mac: about 7 times slower than the M6
-    assert big["pocket"] == 5.4 and big["kokoro"] == 2.4          # Kokoro is known everywhere, from the 8 GB measure
+    assert big["pocket"] == 6.8 and big["kokoro"] == 24.0         # measured on the M6
     (tmp_path / "speeds.json").write_text(json.dumps({"pocket": 1.3}))
     assert b.load_speeds(SMALL)["pocket"] == 1.3                    # a measure on this Mac wins
     assert b.load_speeds(BIG)["pocket"] == 1.3
