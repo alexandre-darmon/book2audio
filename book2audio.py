@@ -1493,6 +1493,10 @@ class VoiceHung(RuntimeError):
     """The voice stopped answering: it was stopped, and is started again at the next passage."""
 
 
+class VoiceCouldNotStart(RuntimeError):
+    """The voice model could not be loaded or started: said plainly, the cause is kept as its __cause__."""
+
+
 class ReadingError(Exception):
     """A failure said in plain words to the reader, unlike an error of the program."""
 
@@ -1790,6 +1794,7 @@ def level(audio, rate: int):
 
 
 GIVE_UP_AFTER = 3        # passages in a row the voice cannot read: then it is the voice that is broken, not the text
+LAST_VOICE_ERROR: list[BaseException | None] = [None]   # why the voice last failed: said when it gives up
 
 
 def say_safely(synth, text: str):
@@ -1805,6 +1810,7 @@ def say_safely(synth, text: str):
         except (Stopped, KeyboardInterrupt, SystemExit):
             raise
         except VoiceHung as e:                       # each try would cost minutes: left out at once
+            LAST_VOICE_ERROR[0] = e
             REPORT.log(f"   Left out a passage the voice got stuck on: {text[:80]}")
             return None
         except Exception as e:
@@ -1819,7 +1825,8 @@ def say_safely(synth, text: str):
                 pieces.append(np.asarray(synth.say(sentence), dtype=np.float32).reshape(-1))
             except (Stopped, KeyboardInterrupt, SystemExit):
                 raise
-            except VoiceHung:
+            except VoiceHung as e:
+                error = e
                 REPORT.log(f"   Left out a sentence the voice got stuck on: {sentence[:80]}")
                 break
             except Exception as e:
@@ -1827,8 +1834,21 @@ def say_safely(synth, text: str):
                 REPORT.log(f"   Left out a sentence the voice could not read: {sentence[:80]}")
         if pieces:
             return np.concatenate(pieces)
+    LAST_VOICE_ERROR[0] = error
     REPORT.log(f"   Left out a passage the voice could not read ({type(error).__name__}: {str(error)[:120]}): {text[:80]}")
     return None
+
+
+def voice_gave_up(failed: int) -> str:
+    """Why the voice gave up, in words that say what to do: stuck, out of memory, or just unable to read."""
+    last = LAST_VOICE_ERROR[0]
+    if last is not None:
+        REPORT.log(f"The voice gave up. Technical detail: {technical(last)}")
+    why = plain_failure(last) if last is not None else ""
+    if why in (VOICE_STUCK, NO_MEMORY):
+        return why
+    return (f"The voice could not read {failed} passages in a row. Start the queue again; if it fails "
+            "at the same place, try another voice or model.")
 
 
 def render_chapter(synth, script: list[tuple[str, float]], pcm: Path, tracker: Tracker | None = None, resume: bool = True,
@@ -1884,11 +1904,11 @@ def render_chapter(synth, script: list[tuple[str, float]], pcm: Path, tracker: T
                                                "levelled": levelled}))
                     tmp.replace(state_file)
                     del SKIPPED[-failed:]
-                    raise ReadingError(f"The voice could not read {failed} passages in a row. Start the queue again; if it fails "
-                                       "at the same place, try another voice or model.")
+                    raise ReadingError(voice_gave_up(failed))
                 audio = np.zeros(0, dtype=np.float32)
             else:
                 failed = 0
+                LAST_VOICE_ERROR[0] = None
             if levelled and len(audio):
                 with TIMINGS.time("level"):
                     audio = level(audio, rate)
@@ -2194,7 +2214,11 @@ class WorkerSynth:
         self._script.write_text(worker)
         self._command()                              # no uv: said now, before anything is read
         REPORT.log(f"Loading {label} ({', '.join(argv)}). The first use installs it and downloads the model.")
-        self._start()
+        try:
+            self._start()
+        except BaseException:
+            shutil.rmtree(self._dir, ignore_errors=True)    # never started: nobody will close it
+            raise
 
     def _command(self) -> list[str]:
         uv = shutil.which("uv")
@@ -2233,8 +2257,14 @@ class WorkerSynth:
     def _header(self, deadline: float | None) -> dict:
         line = self._read(1 << 16, deadline, line=True)
         if not line.strip():
+            try:                                     # how it ended, before it is stopped for good below
+                code = self.proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                code = None
             self._kill()                             # so that the next passage starts a new one
-            raise RuntimeError(f"{self.label} stopped. The reason is in the Terminal window, just above.")
+            if code in (-9, 137):                    # killed outright, not by us: what macOS does when memory runs out
+                raise MemoryError(f"{self.label} was stopped by macOS, most likely for lack of memory.")
+            raise VoiceCouldNotStart(f"{self.label} stopped.")
         header = json.loads(line)
         if header.get("error"):
             raise RuntimeError(header["error"])
@@ -3066,8 +3096,8 @@ def run_compare(sample: Chapter, language: str, args, out_dir: Path, models: lis
         except KeyboardInterrupt:
             raise
         except BaseException as e:                   # one model failing must not hide the others
-            row["error"] = (str(e) if isinstance(e, SystemExit) else f"{type(e).__name__}: {e}")[:300]
-            REPORT.log(f"{row['label']} failed: {row['error']}")
+            row["error"], detail = plain_failure(e), failure_detail(e)
+            REPORT.log(f"{row['label']} failed: {row['error']}" + (f" Technical detail: {detail}" if detail else ""))
         REPORT.compare(results, "")
     REPORT.log(f"Listen to the {prefix}-*.{fmt} files in {out_dir}")
     return results
@@ -3076,6 +3106,24 @@ def run_compare(sample: Chapter, language: str, args, out_dir: Path, models: lis
 BYTES_PER_SECOND = {"m4a": 8000, "mp3": 16000, "wav": 48000}
 PCM_BYTES_PER_SECOND = 48000                         # the raw audio of the chapter being read, before it is encoded
 DISK_FULL = "The disk is full. Free up some space, then start the queue again: everything read so far is kept."
+# What a failure means for the reader, and what to do. The page has each one in French: same text, word for word.
+NO_MEMORY = ("This Mac ran out of memory for this voice. Quit the other apps, then try again: everything read so far is kept. "
+             "If it happens again, choose a lighter voice model.")
+NO_NETWORK = ("The voice model could not be downloaded. Check that this Mac is connected to the internet, then try again. "
+              "It is downloaded only once.")
+VOICE_DID_NOT_START = ("The voice could not start. Restart book2audio, then try again: everything read so far is kept. "
+                       "If it fails again, choose another voice model.")
+VOICE_STUCK = ("The voice got stuck several times in a row. Restart book2audio, then try again: it goes on where it stopped. "
+               "If it gets stuck at the same place, choose another voice or model.")
+NO_FFMPEG = ("A part of book2audio that writes the audio files (ffmpeg) is missing. Install book2audio again, as the first "
+             "time, then try again: everything read so far is kept.")
+BOOK_UNREADABLE = ("This book file could not be opened: it may be damaged or protected (DRM). Try another copy of the book, "
+                   "ideally an EPUB without DRM.")
+BOOK_GONE = "The copy of this book that book2audio keeps is missing. Remove the book from the queue, then drop it again."
+SOMETHING_WENT_WRONG = ("An unexpected problem stopped this book. Try again: everything read so far is kept. If it fails "
+                        "again, restart book2audio, then try another voice model.")
+NO_TEXT = ("No readable text found in this book: it is protected (DRM) or made of scanned images. Use an EPUB without DRM, "
+           "or a PDF whose text can be selected.")
 
 
 def size_text(n: float) -> str:
@@ -3106,6 +3154,73 @@ def disk_full(error: BaseException, folder: Path) -> bool:
         return isinstance(error, subprocess.CalledProcessError) and shutil.disk_usage(folder).free < 50_000_000
     except OSError:
         return False
+
+
+# Network failures of huggingface_hub, requests, httpx and urllib, known by name so that none of them need be imported.
+NETWORK_ERRORS = {"ConnectionError", "ConnectError", "ConnectTimeout", "ReadTimeout", "Timeout", "MaxRetryError",
+                  "NewConnectionError", "NameResolutionError", "LocalEntryNotFoundError", "OfflineModeIsEnabled",
+                  "URLError", "gaierror"}
+MEMORY_WORDS = ("[metal::malloc]", "insufficient memory", "out of memory", "outofmemory")
+
+
+def failure_chain(error: BaseException) -> list[BaseException]:
+    """The error and what caused it, cause first then context, at most 10 deep."""
+    chain: list[BaseException] = []
+    while error is not None and len(chain) < 10 and all(error is not e for e in chain):
+        chain.append(error)
+        error = error.__cause__ or error.__context__
+    return chain
+
+
+def out_of_memory(e: BaseException) -> bool:
+    return (isinstance(e, MemoryError) or isinstance(e, OSError) and e.errno == errno.ENOMEM
+            or any(w in str(e).lower() for w in MEMORY_WORDS))
+
+
+def network_down(e: BaseException) -> bool:
+    if isinstance(e, (BrokenPipeError, ConnectionResetError)):     # the pipe to a voice process, not the internet
+        return False
+    text = str(e).lower()
+    return (any(c.__name__ in NETWORK_ERRORS for c in type(e).__mro__)
+            or any(w in text for w in ("huggingface.co", "check your connection", "name resolution")))
+
+
+def plain_failure(error: BaseException, folder: Path | None = None, opening: bool = False) -> str:
+    """What a failure means for the reader and what to do, in plain words. The technical
+    detail goes to the log: the most useful answer comes first, the generic one last."""
+    if isinstance(error, ReadingError) or isinstance(error, SystemExit) and isinstance(error.code, str):
+        return str(error)[:300]                      # already plain (Calibre's own words may follow)
+    chain = failure_chain(error)
+    full = (errno.ENOSPC, getattr(errno, "EDQUOT", errno.ENOSPC))
+    if any(isinstance(e, OSError) and e.errno in full or folder is not None and disk_full(e, folder) for e in chain):
+        return DISK_FULL
+    if any(out_of_memory(e) for e in chain):
+        return NO_MEMORY
+    if any(isinstance(e, (FileNotFoundError, PermissionError)) and "ffmpeg" in str(e.filename or "")
+           or isinstance(e, TypeError) and not ffmpeg_exe() for e in chain):
+        return NO_FFMPEG
+    if any(network_down(e) for e in chain):
+        return NO_NETWORK
+    if opening:
+        return BOOK_GONE if any(isinstance(e, FileNotFoundError) for e in chain) else BOOK_UNREADABLE
+    if any(isinstance(e, VoiceCouldNotStart) for e in chain):
+        return VOICE_DID_NOT_START
+    if any(isinstance(e, VoiceHung) for e in chain):
+        return VOICE_STUCK
+    return SOMETHING_WENT_WRONG
+
+
+def technical(error: BaseException) -> str:
+    return f"{type(error).__name__}: {error}"[:500]
+
+
+def failure_detail(error: BaseException) -> str:
+    """The technical side of a failure, for the log: its cause when the failure is already said
+    plainly (the disk is full, from an OSError), and nothing when the plain words are all there is."""
+    if isinstance(error, (SystemExit, ReadingError)):
+        cause = error.__cause__ or error.__context__
+        return technical(cause) if cause is not None else ""
+    return technical(error)
 
 
 def copy_to_icloud(target: Path) -> str:
@@ -3148,6 +3263,16 @@ def start_again_if_another_voice(book: Book, out_dir: Path, key: dict) -> str:
     REPORT.log(f"Another voice was used before: {len(old)} chapter{'s' if len(old) > 1 else ''} moved to the Trash, "
                "the book is read again from the start.")
     return "Read again with this voice: the chapters made with the previous voice were moved to the Trash."
+
+
+def start_voice(args, language: str):
+    """The voice, or VoiceCouldNotStart: a model that cannot load is said plainly, its cause kept for the log."""
+    try:
+        return make_synth(args, language)
+    except (Stopped, KeyboardInterrupt, SystemExit):
+        raise
+    except Exception as e:
+        raise VoiceCouldNotStart(technical(e)) from e
 
 
 def run_book(book: Book, selection: list[int], language: str, args, out_dir: Path) -> list[str]:
@@ -3238,7 +3363,7 @@ def run_book(book: Book, selection: list[int], language: str, args, out_dir: Pat
     with keep_awake():
         try:
             with TIMINGS.time("load"):
-                synth = make_synth(args, language) if todo else None
+                synth = start_voice(args, language) if todo else None
             reading_from = time.time()
             if todo and not loaded and not DOWNLOADED:
                 save_load_time(model, reading_from - started)    # shown the next time this model loads
@@ -3332,7 +3457,7 @@ def open_book(path: Path, min_chars: int) -> Book:
     except (zipfile.BadZipFile, KeyError, ET.ParseError, AttributeError):
         sys.exit(f"{path.name} is not a readable EPUB file.")
     if not book.chapters:
-        sys.exit("No readable text found in this book (DRM-protected, or made of scanned images?).")
+        sys.exit(NO_TEXT)
     book.key = file_key(path)                        # of the file as given: its .source copy in the folder has the same
     return book
 
@@ -3788,7 +3913,25 @@ Object.keys(LANGS).forEach(k => { WORDS[k] = LANGS[k][0].toUpperCase() + LANGS[k
 Object.assign(WORDS, { Woman:"Femme", Man:"Homme", Casual:"Décontracté", Cheerful:"Enjoué", Default:"Par défaut", Neutral:"Neutre",
   "Reading...":"Lecture...", "This book is no longer open. Drop it again.":"Ce livre n'est plus ouvert. Déposez-le à nouveau.",
   "The queue has just changed. Try again.":"La file vient de changer. Réessayez.",
-  "No readable text found in this book (DRM-protected, or made of scanned images?).":"Aucun texte lisible dans ce livre (protégé par DRM, ou fait d'images scannées ?)." });
+  "No readable text found in this book: it is protected (DRM) or made of scanned images. Use an EPUB without DRM, or a PDF whose text can be selected.":
+    "Aucun texte lisible dans ce livre : il est protégé (DRM) ou fait d'images scannées. Utilisez un EPUB sans DRM, ou un PDF dont le texte peut être sélectionné.",
+  // why a book failed, and what to do (NO_MEMORY, NO_NETWORK... in the Python code: the same words)
+  "This Mac ran out of memory for this voice. Quit the other apps, then try again: everything read so far is kept. If it happens again, choose a lighter voice model.":
+    "Ce Mac a manqué de mémoire pour cette voix. Quittez les autres applications, puis réessayez : tout ce qui a déjà été lu est gardé. Si cela recommence, choisissez un modèle de voix plus léger.",
+  "The voice model could not be downloaded. Check that this Mac is connected to the internet, then try again. It is downloaded only once.":
+    "Le modèle de voix n'a pas pu être téléchargé. Vérifiez que ce Mac est connecté à Internet, puis réessayez. Il n'est téléchargé qu'une seule fois.",
+  "The voice could not start. Restart book2audio, then try again: everything read so far is kept. If it fails again, choose another voice model.":
+    "La voix n'a pas pu démarrer. Redémarrez book2audio, puis réessayez : tout ce qui a déjà été lu est gardé. Si l'échec revient, choisissez un autre modèle de voix.",
+  "The voice got stuck several times in a row. Restart book2audio, then try again: it goes on where it stopped. If it gets stuck at the same place, choose another voice or model.":
+    "La voix s'est bloquée plusieurs fois de suite. Redémarrez book2audio, puis réessayez : la lecture reprend là où elle s'est arrêtée. Si elle se bloque au même endroit, choisissez une autre voix ou un autre modèle.",
+  "A part of book2audio that writes the audio files (ffmpeg) is missing. Install book2audio again, as the first time, then try again: everything read so far is kept.":
+    "Un composant de book2audio qui écrit les fichiers audio (ffmpeg) est manquant. Réinstallez book2audio comme la première fois, puis réessayez : tout ce qui a déjà été lu est gardé.",
+  "This book file could not be opened: it may be damaged or protected (DRM). Try another copy of the book, ideally an EPUB without DRM.":
+    "Ce fichier de livre n'a pas pu être ouvert : il est peut-être abîmé ou protégé (DRM). Essayez une autre copie du livre, de préférence un EPUB sans DRM.",
+  "The copy of this book that book2audio keeps is missing. Remove the book from the queue, then drop it again.":
+    "La copie de ce livre gardée par book2audio a disparu. Retirez le livre de la file, puis déposez-le à nouveau.",
+  "An unexpected problem stopped this book. Try again: everything read so far is kept. If it fails again, restart book2audio, then try another voice model.":
+    "Un problème inattendu a arrêté ce livre. Réessayez : tout ce qui a déjà été lu est gardé. Si l'échec revient, redémarrez book2audio, puis essayez un autre modèle de voix." });
 const num = s => String(s).replace(".", ",");
 const RULES = [
   [/^(.+?), (recommended|too big for this Mac|tight on this Mac|no (\w+) voice)$/, (m, label, tail, lang) => !MODELS_FR[label] ? m :
@@ -4141,7 +4284,7 @@ function showQueue(s) {
     row.innerHTML = `${canMove ? '<span class="grip" aria-hidden="true">⋮⋮</span>' : '<span class="dot"></span>'}<span class="t"></span><span class="links"><a class="open">Open folder</a>${q.status === "running" ? "" : `<a class="rm">Remove</a>`}</span>
       <span class="meta"><span class="what"></span><span class="mini"><i style="width:${q.chapters ? 100 * q.done / q.chapters : 0}%"></i></span><span>${q.done} of ${q.chapters} chapters</span></span>`;
     row.querySelector(".t").textContent = q.title;
-    const what = row.querySelector(".what"); what.textContent = q.status === "error" && q.note ? "Failed: " + q.note : STATUS[q.status]; if (q.status === "error") what.className = "note";
+    const what = row.querySelector(".what"); what.textContent = q.status === "error" && q.note ? "Failed: " + q.note : STATUS[q.status]; if (q.status === "error") { what.className = "note"; what.title = q.detail || ""; }
     if (q.status === "done" && q.note) q.note.split("\n").forEach(t => { const n = document.createElement("span"); n.className = "hint warn"; n.textContent = t; row.append(n); });
     if (q.status === "done") { const h = document.createElement("span"); h.className = "hint";
       h.textContent = q.iphone && !(q.note || "").includes("Not copied to iCloud Drive") ? "Copied to iCloud Drive. On your iPhone: Files, iCloud Drive, Audiobooks, then open the .m4b file in an audiobook player."
@@ -4578,6 +4721,7 @@ def serve_ui(args, port: int = 8765, open_browser: bool = True) -> int:
                 book = session["book"]
                 with lock:
                     view = [{"id": q["id"], "title": q["title"], "status": q["status"], "note": q.get("note", ""),
+                             "detail": q.get("detail", ""),
                              "cover": Path(q["out"]).exists() and any(Path(q["out"]).glob("cover.*")),
                              "iphone": bool(q.get("iphone")) and ICLOUD.exists(),
                              "chapters": len(q["chapters"]), "done": len(files_done(Path(q["out"]), q["chapters"], key=q.get("key")))} for q in items]
@@ -4787,7 +4931,7 @@ def serve_ui(args, port: int = 8765, open_browser: bool = True) -> int:
                     with lock:
                         for q in items:
                             if q["status"] == "error":       # an explicit start is also a retry
-                                q["status"], q["note"] = "waiting", ""
+                                q["status"], q["note"], q["detail"] = "waiting", "", ""
                         save_queue()
                     state.running, state.stop, state.error, state.lines, state.current = True, False, "", [], ""
                     state.kind, state.title = "Getting ready", ""
@@ -4850,20 +4994,28 @@ def serve_ui(args, port: int = 8765, open_browser: bool = True) -> int:
             state.percent, state.left, state.segments, state.now = 0, "", [], 0
             state.load_t0 = 0.0
             state.log(f"=== {item['title']} ===")
-            status, note = "done", ""
+            status, note, detail, opening = "done", "", "", False
             try:
+                if not ffmpeg_exe():                 # the page wants an audiobook file: WAV files alone are not one
+                    raise SystemExit(NO_FFMPEG)
+                opening = True
                 book = open_book(Path(item["epub"]), args.min_chars)
+                opening = False
                 opts = options(item)
                 note = "\n".join(run_book(book, item["chapters"], language_for(book, opts), opts, Path(item["out"])) or [])
             except (Stopped, KeyboardInterrupt):
                 status = "waiting"                   # its position is kept: it goes on from there next time
                 raise
             except BaseException as e:               # one bad book must not block the ones behind it
-                status, note = "error", (str(e) if isinstance(e, (SystemExit, ReadingError)) else f"{type(e).__name__}: {e}")[:200]
+                status, note, detail = "error", plain_failure(e, Path(item["out"]), opening), failure_detail(e)
                 state.log(f"Could not finish this book: {note}")
+                if detail:                           # the plain words for the page, the cause for the log
+                    state.log(f"Technical detail: {detail}")
+                import traceback
+                traceback.print_exc()                # to ~/Library/Logs/book2audio.log when started from the app
             finally:
                 with lock:
-                    item["status"], item["note"] = status, note
+                    item["status"], item["note"], item["detail"] = status, note, detail
                     try:
                         save_queue()
                     except OSError as e:             # a full disk: what went wrong with the book matters more
@@ -4932,7 +5084,9 @@ def serve_ui(args, port: int = 8765, open_browser: bool = True) -> int:
         except BaseException as e:
             if job["kind"] == "queue" and not session["restart"]:
                 resume_at_login(False)               # the queue broke down: starting it at login would only break again
-            state.error = f"{type(e).__name__}: {e}" if not isinstance(e, SystemExit) else str(e)
+            state.error = plain_failure(e)
+            if failure_detail(e):                    # the plain words on the page, the cause in its log
+                state.log(f"Technical detail: {failure_detail(e)}")
             import traceback
             traceback.print_exc()
         finally:

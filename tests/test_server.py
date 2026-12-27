@@ -403,12 +403,45 @@ def test_a_book_that_cannot_be_opened_does_not_block_the_next(app):
     Path(first["epub"]).unlink()                           # the kept copy was deleted meanwhile
     call(url, "/queue/start")
     s = wait_until(lambda: (lambda s: s if [q["status"] for q in s["queue"]] == ["error", "running"] else None)(call(url, "/status")[1]))
-    assert s["queue"][0]["note"]
+    # what to do, in plain words; the technical cause is kept beside it, and saved with the queue
+    assert s["queue"][0]["note"] == b.BOOK_GONE
+    assert "FileNotFoundError" in s["queue"][0]["detail"]
+    assert json.loads(b.QUEUE_FILE.read_text())[0]["detail"] == s["queue"][0]["detail"]
+    assert s["queue"][1]["detail"] == ""
     idle(url)
     # an explicit start is also a retry: the book in error is waiting again
     call(url, "/queue/start")
     wait_until(lambda: call(url, "/status")[1]["queue"][1]["status"] == "running")
-    assert call(url, "/status")[1]["queue"][0]["status"] == "error"   # tried again, still missing
+    again = call(url, "/status")[1]["queue"][0]
+    assert again["status"] == "error" and again["note"] == b.BOOK_GONE   # tried again, still missing
+    assert "FileNotFoundError" in again["detail"]
+    clear_queue(url)
+
+
+def test_an_unexpected_failure_is_said_plainly_and_kept_in_the_log(app, monkeypatch):
+    url = app["url"]
+    clear_queue(url)
+    def broken(book, selection, language, args, out_dir):
+        raise ValueError("odd thing")
+    monkeypatch.setattr(b, "run_book", broken)
+    call(url, "/queue/add", {"id": open_book(app, "pdf")["id"], "chapters": [1]})
+    call(url, "/queue/start")
+    s = wait_until(lambda: (lambda s: s if not s["running"] and s["queue"][0]["status"] == "error" else None)(call(url, "/status")[1]))
+    assert s["queue"][0]["note"] == b.SOMETHING_WENT_WRONG
+    assert s["queue"][0]["detail"] == "ValueError: odd thing"
+    assert any("Technical detail: ValueError: odd thing" in line for line in s["lines"])
+    clear_queue(url)
+
+
+def test_a_missing_ffmpeg_fails_the_book_plainly(app, monkeypatch):
+    # without ffmpeg there would only be WAV files and no audiobook: the book fails, saying what to do
+    url = app["url"]
+    clear_queue(url)
+    monkeypatch.setattr(b, "ffmpeg_exe", lambda: None)
+    call(url, "/queue/add", {"id": open_book(app, "pdf")["id"], "chapters": [1]})
+    call(url, "/queue/start")
+    s = wait_until(lambda: (lambda s: s if not s["running"] and s["queue"][0]["status"] != "waiting" else None)(call(url, "/status")[1]))
+    assert s["queue"][0]["status"] == "error" and s["queue"][0]["note"] == b.NO_FFMPEG
     clear_queue(url)
 
 
@@ -473,7 +506,8 @@ def test_queue_file_comes_back_after_a_restart(app, tmp_path, monkeypatch):
             time.sleep(0.05)
         assert [(q["id"], q["status"]) for q in queue] == [("1", "error"), ("2", "done"), ("3", "error")]
         assert queue[0]["done"] == 1 and queue[0]["chapters"] == 2        # the chapter already made is counted
-        assert queue[2]["note"] == "boom"
+        assert queue[0]["note"] == b.BOOK_GONE
+        assert queue[2]["note"] == "boom" and queue[2]["detail"] == ""     # a row saved before details were kept
     finally:
         call(url, "/quit")
         thread.join(10)

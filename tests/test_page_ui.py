@@ -604,7 +604,52 @@ def test_night_messages_are_french():
              "1 passage the voice could not read was left out.", "4 passages the voice could not read were left out.",
              "Failed: Not enough free space on the disk: this book needs about 1.2 GB, and 350 MB are free. Free up some space, then start again.",
              "Failed: The voice could not read 3 passages in a row. Start the queue again; if it fails at the same place, try another voice or model."]
+    texts += [getattr(b, name) for name in FAILURES]
     out = french_of(texts)
     assert all(f != t for t, f in zip(texts, out)), out
     assert out[3] == "Un passage que la voix n'a pas su lire a été omis."
     assert "1,2 Go" in out[5] and "350 Mo" in out[5] and out[5].startswith("Échec : Pas assez de place")
+
+
+FAILURES = ["NO_MEMORY", "NO_NETWORK", "VOICE_DID_NOT_START", "VOICE_STUCK", "NO_FFMPEG", "BOOK_UNREADABLE", "BOOK_GONE",
+            "SOMETHING_WENT_WRONG", "NO_TEXT"]
+
+
+@needs_node
+@pytest.mark.parametrize("name", FAILURES)
+def test_failure_messages_are_french(name):
+    # in the queue as "Failed: ...", and alone under "Stopped on an error"
+    text = getattr(b, name)
+    assert not still_english(text)
+    assert not still_english("Failed: " + text)
+
+
+def test_every_failure_constant_is_found():
+    # each plain answer of plain_failure is a WORDS key, word for word: a new English text cannot lose its French
+    import inspect
+    returned = set(re.findall(r"\b([A-Z][A-Z_]{3,})\b", inspect.getsource(b.plain_failure))) - {"ENOSPC", "EDQUOT"}
+    assert returned <= set(FAILURES) | {"DISK_FULL"}, returned
+    for name in returned | set(FAILURES):
+        assert json.dumps(getattr(b, name), ensure_ascii=False) + ":" in SCRIPT, name
+
+
+def test_a_failed_book_shows_what_to_do_and_keeps_the_detail(server):
+    sync_api = playwright_api()
+    detail = "RuntimeError: [metal::malloc] Attempting to allocate 9000000000 bytes"
+
+    def with_a_failed_book(route):                     # the queue as the server would send it after the failure
+        reply = status(server[0])
+        reply["queue"] = [{"id": "x1", "title": "Le Livre", "status": "error", "note": b.NO_MEMORY, "detail": detail,
+                           "cover": False, "iphone": False, "chapters": 3, "done": 1}]
+        route.fulfill(json=reply)
+    with sync_api.sync_playwright() as p:
+        browser = launch_browser(p)
+        try:
+            page = browser.new_context(locale="fr-FR").new_page()
+            page.route("**/status", with_a_failed_book)
+            page.goto(server[0])
+            what = page.locator("#qlist .q .note")           # the status of a failed book takes the look of a note
+            sync_api.expect(what).to_have_text(re.compile(r"^Échec : Ce Mac a manqué de mémoire"), timeout=10000)
+            assert what.get_attribute("title") == detail    # the cause, in English, when the failure is hovered
+        finally:
+            browser.close()

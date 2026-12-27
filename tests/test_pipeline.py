@@ -1417,3 +1417,100 @@ def test_the_reading_key_names_a_model_as_the_page_does():
         {"model": "voxtral-4bit", "voice": "fr_female", "lang": "fr", "speed": 1.0, "lang_code": ""}
     assert b.default_voice("kokoro", "en-gb") == "bf_emma" and b.default_voice(b.DEFAULT_MODEL, "fr") == "ff_siwis"
     assert b.default_voice("kyutai", "xx") == b.KYUTAI_VOICES["en"] and b.default_voice("some/other-model", "fr") == ""
+
+
+# --------------------------------------------------------------------------
+# A failure said in plain words, its technical side kept for the log
+# --------------------------------------------------------------------------
+class LocalEntryNotFoundError(Exception):            # named as huggingface_hub's: matched by name, never imported
+    pass
+
+
+class ConnectError(Exception):                       # named as httpx's
+    pass
+
+
+def caused_by(error, cause):
+    try:
+        raise error from cause
+    except type(error) as e:
+        return e
+
+
+@pytest.mark.parametrize("error, kwargs, expected", [
+    (OSError(28, "No space left on device"), {}, "DISK_FULL"),
+    (MemoryError(), {}, "NO_MEMORY"),
+    (RuntimeError("[metal::malloc] Attempting to allocate 9000000000 bytes"), {}, "NO_MEMORY"),
+    (LocalEntryNotFoundError("cannot find the requested files in the local cache"), {}, "NO_NETWORK"),
+    (caused_by(RuntimeError("could not load"), ConnectError("[Errno 8] nodename nor servname")), {}, "NO_NETWORK"),
+    (FileNotFoundError(2, "No such file or directory", "/opt/homebrew/bin/ffmpeg"), {}, "NO_FFMPEG"),
+    (FileNotFoundError(2, "No such file or directory", "/x/.source.epub"), {"opening": True}, "BOOK_GONE"),
+    (ValueError("bad mobi"), {"opening": True}, "BOOK_UNREADABLE"),
+    (b.VoiceCouldNotStart("x"), {}, "VOICE_DID_NOT_START"),
+    (b.VoiceHung("x"), {}, "VOICE_STUCK"),
+    (SystemExit("plain words"), {}, "plain words"),
+    (b.ReadingError("plain"), {}, "plain"),
+    (BrokenPipeError(), {}, "SOMETHING_WENT_WRONG"),               # the pipe to a voice process, not the internet
+    (ValueError("odd"), {}, "SOMETHING_WENT_WRONG"),
+])
+def test_plain_failure_maps_the_common_failures(error, kwargs, expected):
+    assert b.plain_failure(error, **kwargs) == getattr(b, expected, expected)
+
+
+def test_a_full_disk_outside_the_reading_is_still_said_plainly(tmp_path, monkeypatch):
+    monkeypatch.setattr(b.shutil, "disk_usage", lambda p: argparse.Namespace(total=10**12, used=0, free=10_000_000))
+    assert b.plain_failure(subprocess.CalledProcessError(1, ["ffmpeg"]), tmp_path) == b.DISK_FULL
+
+
+def test_the_detail_of_a_plain_failure_is_its_cause():
+    assert b.failure_detail(ValueError("odd")) == "ValueError: odd"
+    assert b.failure_detail(caused_by(SystemExit(b.DISK_FULL), OSError(28, "No space left on device"))).startswith("OSError: [Errno 28]")
+    assert b.failure_detail(SystemExit("plain words")) == ""
+
+
+def failing_voice(error):
+    class Failing(FakeVoice):                        # reads the first chapter, then fails on every passage
+        def say(self, text):
+            self.broken = getattr(self, "broken", False) or "La lettre" in text
+            if self.broken:
+                raise error
+            return super().say(text)
+    return Failing()
+
+
+def test_a_voice_that_keeps_getting_stuck_says_so(tmp_path, voices, sandbox, monkeypatch):
+    book = make_epub(tmp_path / "book.epub", TITLES)
+    out = tmp_path / "out"
+    monkeypatch.setattr(b, "make_synth", lambda args, language: failing_voice(b.VoiceHung("Fake did not answer")))
+    with pytest.raises(b.ReadingError) as caught:
+        b.run_book(book, [1, 2, 3], "fr", make_args(), out)
+    assert str(caught.value) == b.VOICE_STUCK
+    assert [m["title"] for m in m4b_chapters(out / "Le Livre.m4b")] == ["Le départ"]    # what was read is kept
+    assert any("Technical detail: VoiceHung" in m for m in sandbox.logs)
+
+
+def test_a_voice_out_of_memory_says_so(tmp_path, voices, sandbox, monkeypatch):
+    book = make_epub(tmp_path / "book.epub", TITLES)
+    error = RuntimeError("[metal::malloc] Attempting to allocate 9000000000 bytes")
+    monkeypatch.setattr(b, "make_synth", lambda args, language: failing_voice(error))
+    with pytest.raises(b.ReadingError) as caught:
+        b.run_book(book, [1, 2, 3], "fr", make_args(), tmp_path / "out")
+    assert str(caught.value) == b.NO_MEMORY
+
+
+def test_a_voice_that_cannot_load_says_what_to_do(tmp_path, voices, sandbox, monkeypatch):
+    book = make_epub(tmp_path / "book.epub", TITLES)
+    for error, expected in ((RuntimeError("boom"), b.VOICE_DID_NOT_START), (ConnectError("no route"), b.NO_NETWORK)):
+        def cannot_load(args, language):
+            raise error
+        monkeypatch.setattr(b, "make_synth", cannot_load)
+        with pytest.raises(b.VoiceCouldNotStart) as caught:
+            b.run_book(book, [1], "fr", make_args(), tmp_path / "out")
+        assert b.plain_failure(caught.value) == expected
+
+
+@pytest.mark.parametrize("ending, expected", [("os._exit(1)", b.VoiceCouldNotStart), ("os.kill(os.getpid(), signal.SIGKILL)", MemoryError)])
+def test_a_voice_process_that_ends_before_answering_says_why(tmp_path, ending, expected):
+    # killed outright, as macOS does when memory runs out, it is not just "stopped"
+    with pytest.raises(expected):
+        LocalWorker("Fake TTS", "fake|{voice}", f"import os, signal\n{ending}\n", [], ["v"])
