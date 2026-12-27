@@ -2479,11 +2479,25 @@ def model_name(model: str) -> str:
     return next((alias for alias, full in MODEL_ALIASES.items() if full.lower() == model.lower()), model.lower())
 
 
+def reading_lang(language: str) -> str:
+    """The language of a reading key: its two letters. The region changes nothing in the sound once the voice is
+    chosen (a Kokoro voice carries its own: bf_emma is British), and the command line writes "fr-fr" where the page
+    writes "fr": the same reading must be told the same on both sides."""
+    return (language or "").lower().split("-")[0]
+
+
+def same_reading(made, key: dict) -> bool:
+    """Whether a chapter recorded with `made` was read as `key` would read it. Records written before the language
+    was cut to two letters ("fr-fr") still compare equal."""
+    return isinstance(made, dict) and ({**made, "lang": reading_lang(str(made.get("lang", "")))}
+                                       == {**key, "lang": reading_lang(key.get("lang", ""))})
+
+
 def reading_key(args, language: str) -> dict:
     """What makes a chapter sound the way it does. Chapters made with another key are not mixed in one book."""
     model = args.model or default_model(language)
     voice = getattr(args, "voice", None) or default_voice(model, language)
-    key = {"model": model_name(model), "voice": voice, "lang": language.lower(),
+    key = {"model": model_name(model), "voice": voice, "lang": reading_lang(language),
            "speed": float(args.speed or 1.0), "lang_code": args.lang_code or ""}
     path = my_voice_path(voice) if "chatterbox" in MODEL_ALIASES.get(key["model"], key["model"]) else None
     if path:
@@ -2607,7 +2621,7 @@ def claim_folder(out: Path, book: Book) -> None:
 
 
 def folder_owner(folder: Path, book: Book) -> bool | None:
-    """True: this book's folder. False: another book's. None: free, or nothing tells (it may be taken)."""
+    """True: this book's folder. False: another book's, or it may be (never written over). None: free."""
     if not folder.is_dir():
         return None
     try:
@@ -2619,12 +2633,38 @@ def folder_owner(folder: Path, book: Book) -> bool | None:
     source = next(folder.glob(".source.*"), None)    # made by the page before the mark existed
     if source is not None:
         return file_key(source) == book.key
-    # made by the command line before the mark existed: its chapter files are this book's only if their names all are
-    chapters = {p.name for p in folder.iterdir() if OLD_CHAPTER.match(p.name)}
+    # made by the command line before the mark existed: its chapter files are this book's only if their names all are,
+    # and if the book named in their tags is this one. Names alone are not enough ("Chapitre 1" is in many books):
+    # when the tags cannot tell, the folder counts as another book's, so that no audio is ever written over.
+    chapters = sorted(p.name for p in folder.iterdir() if OLD_CHAPTER.match(p.name))
     if not chapters:
         return None
     mine = {chapter_target(folder, n, c, ext).name for n, c in enumerate(book.chapters, 1) for ext in ("m4a", "mp3", "wav")}
-    return chapters <= mine
+    if not set(chapters) <= mine:
+        return False
+    tags = next((t for name in chapters if (t := audio_tags(folder / name))), None)
+    return bool(tags and book.author and tags.get("album", "").strip() == book.title.strip()
+                and tags.get("artist", "").strip() == book.author.strip())
+
+
+def audio_tags(path: Path) -> dict[str, str]:
+    """The tags of an audio file (album, artist...), read by ffmpeg. Empty when there are none or they cannot be read."""
+    try:
+        done = subprocess.run([ffmpeg_exe(), "-v", "error", "-i", str(path), "-f", "ffmetadata", "-"],
+                              capture_output=True, timeout=30)
+    except (OSError, ValueError, TypeError, subprocess.SubprocessError):
+        return {}
+    if done.returncode:
+        return {}
+    tags: dict[str, str] = {}
+    unescape = lambda t: re.sub(r"\\(.)", r"\1", t, flags=re.S)          # a backslash escapes = ; # \ and a line end
+    for line in re.findall(r"(?:\\.|[^\\\n])+", done.stdout.decode("utf-8", errors="replace"), flags=re.S):
+        if line.startswith("["):                     # a chapter or a stream: only the file's own tags
+            break
+        pair = re.fullmatch(r"((?:\\.|[^\\=])*)=(.*)", line, flags=re.S)
+        if pair and not line.startswith((";", "#")):
+            tags.setdefault(unescape(pair[1]).lower(), unescape(pair[2]))
+    return tags
 
 
 def default_out(book: Book, reserved: dict[str, str] | None = None) -> Path:
@@ -2657,7 +2697,9 @@ def default_out(book: Book, reserved: dict[str, str] | None = None) -> Path:
 def m4b_name(title: str, out_dir: Path) -> str:
     """The audiobook is named like its folder ("Tome 1 - Dupont.m4b"), so two books never share a name in iCloud."""
     base = safe_name(title)
-    mine = out_dir.parent == Path.home() / "Audiobooks" and out_dir.name.startswith(base)
+    # the names default_out gives: <title>, <title> - <author>, and <title cut at 70> (<key>), with a number at worst
+    mine = out_dir.parent == Path.home() / "Audiobooks" and (
+        out_dir.name.startswith(base) or re.fullmatch(re.escape(base[:70].strip()) + r" \([0-9a-f]{6}\)( \d+)?", out_dir.name))
     return (out_dir.name if mine else base) + ".m4b"
 
 
@@ -2673,7 +2715,7 @@ def run_preview(book: Book, chapter_number: int, language: str, args, out_dir: P
     target = out_dir / f"preview.{fmt}"
     pcm = out_dir / ".tmp-preview.pcm"
     script = build_script(sample, not args.no_titles, language, args.plain)
-    synth = make_synth(args, language)
+    synth = start_voice(args, language)
     _, _, rate = render_chapter(synth, script, pcm, Tracker(script_chars(script)), resume=False)
     encode(pcm, rate, target, {"title": "Preview"})
     REPORT.log(f"Preview written to {target}")
@@ -2895,7 +2937,7 @@ def run_voice_samples(model: str, language: str, voices: list[str], args) -> Non
         stem = voice_stem(model, short, voice)
         REPORT.voices(k, len(voices), label, stem)
         try:
-            synth = make_synth(argparse.Namespace(**{**vars(args), "model": model, "voice": voice}), short)
+            synth = start_voice(argparse.Namespace(**{**vars(args), "model": model, "voice": voice}), short)
             pcm = VOICE_DIR / f".tmp-{stem}.pcm"
             _, _, rate = render_chapter(synth, script, pcm, None, resume=False)
             encode(pcm, rate, VOICE_DIR / f"{stem}.{fmt}", {"title": f"{names.get(voice, voice)} ({label})", "artist": "book2audio"})
@@ -3120,7 +3162,7 @@ def run_compare(sample: Chapter, language: str, args, out_dir: Path, models: lis
             opts = argparse.Namespace(**{**vars(args), "model": model, "voice": None})
             lang = "en" if model == "kokoro" and language.startswith("en") else language
             started = time.time()
-            synth = make_synth(opts, lang)
+            synth = start_voice(opts, lang)
             row["load_s"] = round(time.time() - started, 1)
             pcm = out_dir / f".tmp-{prefix}-{model}.pcm"
             started = time.time()
@@ -3289,24 +3331,27 @@ def copy_to_icloud(target: Path) -> str:
     return ""
 
 
-def start_again_if_another_voice(book: Book, out_dir: Path, key: dict) -> str:
+def start_again_if_another_voice(book: Book, out_dir: Path, key: dict) -> tuple[str, list[int]]:
     """Chapters made with another voice, model or speed are never mixed with this reading in one audiobook:
-    they go to the Trash, with the audiobook built from them, and the book is read again. Returns the note to show."""
+    they go to the Trash, with the audiobook built from them, and the book is read again.
+    Returns the note to show and the chapters moved to the Trash, which must be read again with this voice."""
     made = load_made_with(out_dir)
     # A file with no record (a folder made before the record existed, or copied in) counts as this voice:
     # audio is never thrown away on a guess.
-    old = [out_dir / name for name, k in made.items() if k != key and (out_dir / name).exists()]
+    old = [out_dir / name for name, k in made.items() if not same_reading(k, key) and (out_dir / name).exists()]
     if not old:
-        return ""
+        return "", []
+    numbers = {chapter_target(out_dir, n, c, ext).name: n for n, c in enumerate(book.chapters, 1) for ext in ("m4a", "mp3", "wav")}
+    trashed = sorted({numbers[p.name] for p in old if p.name in numbers})
     books = {out_dir / m4b_name(book.title, out_dir), out_dir / f"{safe_name(book.title)}.m4b"}
     for path in old + [p for p in books if p.exists()]:
         to_trash(path)
     for path in [*out_dir.glob(".tmp-*.pcm"), *out_dir.glob(".tmp-*.json")]:
         path.unlink(missing_ok=True)                 # raw audio of a chapter begun with the other voice: of no use
-    save_made_with(out_dir, {name: k for name, k in made.items() if k == key})
+    save_made_with(out_dir, {name: k for name, k in made.items() if same_reading(k, key)})
     REPORT.log(f"Another voice was used before: {len(old)} chapter{'s' if len(old) > 1 else ''} moved to the Trash, "
                "the book is read again from the start.")
-    return "Read again with this voice: the chapters made with the previous voice were moved to the Trash."
+    return "Read again with this voice: the chapters made with the previous voice were moved to the Trash.", trashed
 
 
 def start_voice(args, language: str):
@@ -3326,7 +3371,10 @@ def run_book(book: Book, selection: list[int], language: str, args, out_dir: Pat
     claim_folder(out_dir, book)                      # from now on, another book with this title goes elsewhere
     read_titles = not args.no_titles
     key = reading_key(args, language)
-    again = start_again_if_another_voice(book, out_dir, key)
+    again, trashed = start_again_if_another_voice(book, out_dir, key)
+    # The chapters just moved to the Trash are read again too: a book is never rebuilt from only the chapters ticked now.
+    if trashed:
+        selection = sorted(set(selection) | set(trashed))
     todo = [n for n in selection if not chapter_target(out_dir, n, book.chapters[n - 1], fmt).exists()]
     for n in selection:
         if n not in todo:
@@ -3893,6 +3941,10 @@ const MODELS_FR = { "Natural (Voxtral 4-bit)":"Naturel (Voxtral 4-bit)", "Natura
   "Kyutai TTS (experimental)":"Kyutai TTS (expérimental)", "Light, on the CPU (Pocket TTS)":"Léger, sur le processeur (Pocket TTS)",
   "Fast (Kokoro)":"Rapide (Kokoro)", "Your own voice (experimental)":"Votre propre voix (expérimental)" };
 const WORDS = { ...MODELS_FR,
+  "The voice models need a Mac with Apple Silicon (M1 or later): mlx-audio is not available here.":
+    "Les modèles de voix demandent un Mac avec une puce Apple (M1 ou plus récent) : mlx-audio n'est pas disponible ici.",
+  "Reading PDF files needs the pypdfium2 package. Update book2audio, or run:  uv tool install --force book2audio":
+    "La lecture des fichiers PDF demande le module pypdfium2. Mettez book2audio à jour, ou lancez :  uv tool install --force book2audio",
   "The disk is full. Free up some space, then start the queue again: everything read so far is kept.":
     "Le disque est plein. Libérez de la place, puis relancez la file : tout ce qui a déjà été lu est gardé.",
   "Not copied to iCloud Drive: it is not enabled on this Mac.": "Pas copié dans iCloud Drive : il n'est pas activé sur ce Mac.",
@@ -3993,6 +4045,7 @@ Object.assign(WORDS, { Woman:"Femme", Man:"Homme", Casual:"Décontracté", Cheer
     "Un problème inattendu a arrêté ce livre. Réessayez : tout ce qui a déjà été lu est gardé. Si l'échec revient, redémarrez book2audio, puis essayez un autre modèle de voix." });
 const num = s => String(s).replace(".", ",");
 const RULES = [
+  [/^([^:]+) needs uv to install itself \((https:\/\/docs\.astral\.sh\/uv\/)\)\.$/, (m, label, url) => `${MODELS_FR[label] || label} a besoin de uv pour s'installer (${url}).`],
   [/^(.+?), (recommended|too big for this Mac|tight on this Mac|no (\w+) voice)$/, (m, label, tail, lang) => !MODELS_FR[label] ? m :
     MODELS_FR[label] + (tail === "recommended" ? ", recommandé" : tail.startsWith("too") ? ", trop gros pour ce Mac" : tail.startsWith("tight") ? ", juste sur ce Mac" : `, pas de voix en ${LANGS[lang] || lang}`)],
   [/^, (\w+) according to the book$/, (m, lang) => `, ${LANGS[lang] || lang} d'après le livre`],
@@ -4227,7 +4280,8 @@ function nightTooShort(hours) {                       // offer a faster model; n
   $("summary").append(" ", btn);
 }
 // A chapter made with another voice, model or language is not done for the one chosen: the book is read again with it.
-const sameReading = m => !m || (m.model === $("model").value && m.voice === $("voice").value && m.lang.split("-")[0] === $("lang").value);
+// The server tells whether the choice a chapter was made with keeps it (`same`): the page only checks that it is the one chosen.
+const sameReading = m => !m || (m.same && m.model === $("model").value && m.voice === $("voice").value && m.lang === $("lang").value);
 function markDone() {
   const rows = [...$("chapters").children];
   if (!book || rows.length !== book.chapters.length) return;        // the rows of the book shown are not drawn yet
@@ -4473,7 +4527,9 @@ function poll() {
   api(`/status?lang=${FR ? "fr" : "en"}`).then(s => {
     if ((restarting || offline) && s.boot !== boot) { location.reload(); return; }     // it is back: start from a clean page
     if (restarting) { timer = setTimeout(poll, 700); return; }             // the old one is still closing
-    boot = s.boot; speeds = s.speeds || {}; if (book) countSelected();
+    boot = s.boot;
+    // the summary is drawn again only when a speed changed: drawn every second, its button would lose a click and the focus
+    const ns = s.speeds || {}; if (JSON.stringify(ns) !== JSON.stringify(speeds)) { speeds = ns; if (book) countSelected(); }
     if (s.machine && s.machine.memory_gb) $("mac").textContent = `on ${s.machine.chip}, ${s.machine.memory_gb} GB`;
     showQueue(s); showNow(s); showCompare(s); showVoices(s);
     $("preview").disabled = $("compare").disabled = s.running;
@@ -4627,8 +4683,11 @@ def notify(message: str) -> None:
             (NOTIFIER.parent / "notification.txt").write_text(f"book2audio\n{' '.join(message.split())}\n", encoding="utf-8")
             if subprocess.run(["open", "-g", str(NOTIFIER)], capture_output=True, timeout=5).returncode == 0:
                 return
-        subprocess.run(["osascript", "-e", f'display notification {json.dumps(message)} with title "book2audio"'],
-                       capture_output=True, timeout=5)
+        # The text is passed as an argument, never written into the script: AppleScript reads no \u escape, and a
+        # French notice is never ASCII (« é »). A zero-width space keeps a text starting with "-" from being an option.
+        text = " ".join(message.split())
+        subprocess.run(["osascript", "-e", "on run argv", "-e", 'display notification (item 1 of argv) with title "book2audio"',
+                        "-e", "end run", ("\u200b" if text.startswith("-") else "") + text], capture_output=True, timeout=5)
     except Exception:
         pass
 
@@ -4801,7 +4860,7 @@ def serve_ui(args, port: int = 8765, open_browser: bool = True) -> int:
             return [n for n in chapters if chapter_target(out, n, book.chapters[n - 1], "m4a").exists()]
         made = load_made_with(out) if key else {}    # key: the queued reading; another voice's chapters will be read again
         return [n for n in chapters if out.exists() and (p := next(iter(out.glob(f"{n:02d} - *.m4a")), None))
-                and made.get(p.name) in (None, key)]
+                and (made.get(p.name) is None or same_reading(made[p.name], key))]
 
     def audiobook_of(item: dict) -> Path | None:
         """The .m4b a queued book was given: the very name assemble() writes, never a guess among the files."""
@@ -4812,11 +4871,18 @@ def serve_ui(args, port: int = 8765, open_browser: bool = True) -> int:
         return None
 
     def chapter_files(out: Path) -> list[str]:
-        """The chapter files of a book with no .m4b (WAV or MP3, or no ffmpeg), in reading order."""
+        """The chapter files of a book with no .m4b (WAV or MP3, or no ffmpeg), in reading order: 9, 10, ... 100."""
         try:
-            return sorted(f.name for f in out.iterdir() if re.fullmatch(r"\d{2} - .+\.(m4a|mp3|wav)", f.name))
+            return sorted((f.name for f in out.iterdir() if re.fullmatch(r"\d{2,} - .+\.(m4a|mp3|wav)", f.name)),
+                          key=lambda name: int(name.split(" ", 1)[0]))
         except OSError:
             return []
+
+    def can_listen(item: dict) -> bool:
+        """A finished or failed book, which no book waiting or being read in the same folder may rewrite or move to
+        the Trash (the same book added again, with another voice). Called with the lock held."""
+        return item["status"] in ("done", "error") and not any(
+            q["out"] == item["out"] and q["status"] in ("waiting", "running") for q in items)
 
     def audio_file(query: str) -> Path | None:
         """The audio file the page asks for, from a queued book's folder (by its id) or the book being set up.
@@ -4827,7 +4893,8 @@ def serve_ui(args, port: int = 8765, open_browser: bool = True) -> int:
         if "id" in asked:                            # before the book being set up: the id names the folder
             with lock:
                 item = next((q for q in items if q["id"] == asked["id"][0]), None)
-            if not item or item["status"] not in ("done", "error") or name.startswith(".") or Path(name).suffix.lower() not in AUDIO_TYPES:
+                ended = bool(item) and can_listen(item)
+            if not ended or name.startswith(".") or Path(name).suffix.lower() not in AUDIO_TYPES:
                 return None
             folder = Path(item["out"])
         elif session["out"]:
@@ -4840,10 +4907,24 @@ def serve_ui(args, port: int = 8765, open_browser: bool = True) -> int:
         return path
 
     def made_by(out: Path, book: Book, chapters: list[int]) -> dict[int, dict]:
-        """For the page: the model, voice and language each finished chapter was made with, when it is known."""
+        """For the page: the model, voice and language each finished chapter was made with, when it is known,
+        as the page would send them. `same`: a book queued with that choice would keep the chapter. It is decided
+        here, as run_book decides it (the speed, the language code, a recording made again count too), so the page
+        never says "done" for a chapter the reading will move to the Trash."""
         made = load_made_with(out)
-        return {n: {k: m.get(k) for k in ("model", "voice", "lang")} for n in chapters
-                if (m := made.get(chapter_target(out, n, book.chapters[n - 1], "m4a").name))}
+        found = {}
+        for n in chapters:
+            m = made.get(chapter_target(out, n, book.chapters[n - 1], "m4a").name)
+            if not m:
+                continue
+            choice = {"model": m.get("model"), "voice": m.get("voice"), "lang": reading_lang(str(m.get("lang") or ""))}
+            try:
+                opts = options(choice)
+                choice["same"] = same_reading(m, reading_key(opts, language_for(book, opts)))
+            except Exception:                        # a model or voice this Mac no longer knows: not the same
+                choice["same"] = False
+            found[n] = choice
+        return found
 
     def options(job: dict):
         return argparse.Namespace(**{**vars(args), "model": job.get("model") or args.model, "lang": job.get("lang") or args.lang,
@@ -5011,7 +5092,7 @@ def serve_ui(args, port: int = 8765, open_browser: bool = True) -> int:
                              "iphone": bool(q.get("iphone")) and ICLOUD.exists(),
                              "chapters": len(q["chapters"]), "done": len(on_disk[q["id"]]),
                              # a finished or failed book can be heard in the page, from its .m4b or its chapters
-                             "listen": q["status"] in ("done", "error") and bool(audiobook_of(q) or chapter_files(Path(q["out"])))}
+                             "listen": can_listen(q) and bool(audiobook_of(q) or chapter_files(Path(q["out"])))}
                             for q in items]
                 self.reply({"running": state.running, "lines": state.lines[-12:], "i": state.i, "total": state.total,
                             "error": state.error, "percent": state.percent, "left": state.left, "current": state.current,
@@ -5052,7 +5133,7 @@ def serve_ui(args, port: int = 8765, open_browser: bool = True) -> int:
                 wanted = parse_qs(url.query).get("id", [""])[0]
                 with lock:
                     item = next((dict(q) for q in items if q["id"] == wanted), None)
-                ended = item and item["status"] in ("done", "error")     # a book waiting or being read may be rewritten
+                    ended = bool(item) and can_listen(item)      # a book waiting or being read may be rewritten
                 m4b = audiobook_of(item) if ended else None
                 if m4b:                              # one file: its chapters are times in it
                     return self.reply({"title": item["title"], "file": m4b.name, "chapters": m4b_chapters(m4b)})
@@ -5060,7 +5141,7 @@ def serve_ui(args, port: int = 8765, open_browser: bool = True) -> int:
                 if not files:
                     return self.reply({"error": "No audio yet for this book."}, 404)
                 self.reply({"title": item["title"], "file": "",
-                            "chapters": [{"title": Path(f).stem[5:], "file": f} for f in files]})
+                            "chapters": [{"title": Path(f).stem.split(" - ", 1)[1], "file": f} for f in files]})
             elif url.path == "/voice":                # a voice sample made earlier on this Mac
                 stem = parse_qs(url.query).get("s", [""])[0]
                 path = voice_samples().get(stem) or fetch_published(stem)

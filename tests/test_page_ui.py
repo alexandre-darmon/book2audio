@@ -597,6 +597,43 @@ def test_the_series_shows_under_the_title(server, tmp_path):
             browser.close()
 
 
+def test_a_chapter_made_at_another_speed_is_not_done(server, tmp_path):
+    # the page cannot choose the speed (--speed on the command line): the server's verdict decides, not the page's own guess
+    import pdf_fixtures
+    sync_api = playwright_api()
+    path = tmp_path / "vite.pdf"
+    pdf_fixtures.make(str(path), outline=True, title="Vite")
+    book = b.open_book(path, 500)
+    out = b.default_out(book)
+    out.mkdir(parents=True)
+    b.claim_folder(out, book)
+    names = [b.chapter_target(out, n, book.chapters[n - 1], "m4a").name for n in (1, 2)]
+    for name in names:
+        (out / name).write_bytes(b"x")
+    alba = {"model": "pocket", "voice": "alba", "lang": "fr-fr", "speed": 1.0, "lang_code": ""}     # fr-FR: the same
+    b.save_made_with(out, {names[0]: alba, names[1]: {**alba, "speed": 1.2}})
+    with sync_api.sync_playwright() as p:
+        browser = launch_browser(p)
+        try:
+            page = browser.new_context(locale="fr-FR").new_page()
+            page.goto(server[0])
+            expect = sync_api.expect
+            page.set_input_files("#file", [str(path)])
+            expect(page.locator("#title")).to_have_text("Vite", timeout=20000)
+            page.locator("#change").click()
+            page.select_option("#lang", "fr")
+            page.select_option("#model", "pocket")
+            page.locator('#voices .v[data-id="alba"]').click()
+            rows = page.locator("#chapters .ch")
+            expect(rows.nth(0).locator(".tagk")).to_have_text("fait")
+            expect(rows.nth(0).locator("input")).not_to_be_checked()
+            expect(rows.nth(1).locator(".tagk")).to_have_text("autre voix")
+            expect(rows.nth(1).locator("input")).to_be_checked()
+            expect(page.locator("#again")).to_be_visible()
+        finally:
+            browser.close()
+
+
 def test_chapters_made_with_another_voice_are_read_again(server, tmp_path):
     import pdf_fixtures
     sync_api = playwright_api()
@@ -606,6 +643,7 @@ def test_chapters_made_with_another_voice_are_read_again(server, tmp_path):
     book = b.open_book(path, 500)
     out = b.default_out(book)
     out.mkdir(parents=True)
+    b.claim_folder(out, book)                        # its folder: fake chapter files carry no tags to tell whose they are
     names = [b.chapter_target(out, n, book.chapters[n - 1], "m4a").name for n in (1, 2)]
     for name in names:
         (out / name).write_bytes(b"x")
@@ -674,6 +712,35 @@ def test_every_failure_constant_is_found():
     assert returned <= set(FAILURES) | {"DISK_FULL"}, returned
     for name in returned | set(FAILURES):
         assert json.dumps(getattr(b, name), ensure_ascii=False) + ":" in SCRIPT, name
+
+
+def test_every_message_a_book_can_stop_with_is_in_french():
+    # what sys.exit() or SystemExit() says becomes the queue's note, "Failed: ...": never left in English
+    import ast
+    import inspect
+    samples = {"path.name": "Livre.epub", "path.suffix": ".azw3", "self.label": "Kyutai TTS", "size_text(need)": "2.1 GB",
+               "size_text(free)": "0.4 GB", "hint": "", "result.stderr[-500:]": "", "type(e).__name__": "ValueError",
+               "str(e)[:120]": "bad header", "e": "bad header"}
+    command_line = {"args.book", "args.chapters", "len(book.chapters)", "port"}   # said in the terminal, never in the page
+
+    def texts(node):
+        if isinstance(node, ast.IfExp):
+            return texts(node.body) + texts(node.orelse)
+        if isinstance(node, ast.Constant):
+            return [node.value] if isinstance(node.value, str) else []
+        if isinstance(node, ast.JoinedStr):
+            holes = [ast.unparse(v.value) for v in node.values if not isinstance(v, ast.Constant)]
+            if set(holes) & command_line:
+                return []
+            assert set(holes) <= set(samples), f"give a sample for {set(holes) - set(samples)}"
+            return ["".join(v.value if isinstance(v, ast.Constant) else samples[ast.unparse(v.value)] for v in node.values)]
+        return []
+    found = [t for n in ast.walk(ast.parse(inspect.getsource(b))) if isinstance(n, ast.Call) and n.args
+             and ast.unparse(n.func) in ("sys.exit", "SystemExit") for t in texts(n.args[0])]
+    assert "Kyutai TTS needs uv to install itself (https://docs.astral.sh/uv/)." in found and len(found) >= 12
+    alone = french_of(found)
+    assert not [t for t, f in zip(found, alone) if f == t]
+    assert french_of(["Failed: " + t for t in found]) == ["Échec : " + f for f in alone]
 
 
 def test_a_failed_book_shows_what_to_do_and_keeps_the_detail(server):
@@ -776,6 +843,62 @@ def test_a_finished_book_plays_in_the_page(server, tmp_path, monkeypatch):
             assert not errors, errors
         finally:
             browser.close()
+
+
+def test_the_offer_of_a_quicker_model_holds_while_a_book_is_read(server, tmp_path, monkeypatch):
+    # the page asks for the status every second while a book is read: the offer must not be drawn again each time
+    import pdf_fixtures
+    sync_api = playwright_api()
+    url, books, read = server
+    monkeypatch.setattr(b, "_machine", {"chip": "Apple M1", "memory_gb": 8, "cores": 8, "apple_silicon": True})
+    speeds = tmp_path / "speeds.json"
+    speeds.write_text(json.dumps({"voxtral-4bit": 0.001, "voxtral": 0.001, "pocket": 0.001, "kokoro": 1000}))
+    monkeypatch.setattr(b, "SPEEDS_FILE", speeds)
+    path = tmp_path / "nuit.pdf"
+    pdf_fixtures.make(str(path), outline=True, title="Nuit")
+
+    def post(path, data=None, headers=None, raw=None):
+        body = raw if raw is not None else json.dumps(data or {}).encode()
+        return json.loads(urllib.request.urlopen(urllib.request.Request(url + path, data=body, headers=headers or {}), timeout=20).read())
+    post("/stop")
+    for q in status(url)["queue"]:
+        post("/queue/remove", {"id": q["id"]})
+    shown = post("/open", headers={"X-Name": "un.pdf", "X-Background": "1"}, raw=Path(books[0]).read_bytes())
+    post("/queue/add", {"id": shown["id"], "chapters": [1]})
+    post("/queue/start")
+    with sync_api.sync_playwright() as p:
+        browser = launch_browser(p)
+        try:
+            page = browser.new_context(locale="fr-FR").new_page()
+            errors = []
+            page.on("pageerror", lambda e: errors.append(str(e)))
+            page.goto(url)
+            expect = sync_api.expect
+            page.wait_for_function("Object.keys(speeds).length > 0")
+            assert status(url)["running"]
+            page.set_input_files("#file", [str(path)])
+            expect(page.locator("#title")).to_have_text("Nuit", timeout=20000)
+            page.locator("#change").click()
+            page.select_option("#lang", "fr")
+            offer = page.locator("#summary button")
+            expect(offer).to_have_count(1)
+            offer.focus()
+            button = page.evaluate_handle("document.querySelector('#summary button')")
+            page.wait_for_timeout(2500)                  # two polls at least
+            assert status(url)["running"]
+            assert page.evaluate("b => b.isConnected && document.activeElement === b", button)
+            box = offer.bounding_box()                   # a click held across a poll still lands
+            page.mouse.move(box["x"] + 5, box["y"] + 5)
+            page.mouse.down()
+            page.wait_for_timeout(1200)
+            page.mouse.up()
+            assert page.locator("#model").input_value() == "kokoro"
+            assert not errors, errors
+        finally:
+            browser.close()
+            post("/stop")
+            for q in status(url)["queue"]:
+                post("/queue/remove", {"id": q["id"]})
 
 
 def test_a_book_longer_than_a_night_offers_a_quicker_model(server, tmp_path, monkeypatch):

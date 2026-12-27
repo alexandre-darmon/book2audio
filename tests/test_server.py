@@ -23,6 +23,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import book2audio as b  # noqa: E402
 import pdf_fixtures  # noqa: E402
 
+REAL_NOTIFY = b.notify                               # the app fixture replaces it while the server runs
+
 PNG = bytes.fromhex("89504e470d0a1a0a0000000d4948445200000001000000010806000000"
                     "1f15c4890000000d49444154789c6360000002000154a24f5d0000000049454e44ae426082")
 TEXT = "<p>" + "Il était une fois une maison sur le quai, et personne ne savait qui l'habitait. " * 30 + "</p>"
@@ -492,6 +494,25 @@ def test_notice_text_plurals(kind, lang, done, failed, expected):
     assert b.notice_text(kind, lang, title="Le Quai", done=done, failed=failed) == expected
 
 
+def test_a_french_notification_without_the_helper_app_reaches_applescript_as_text(tmp_path, monkeypatch):
+    # AppleScript reads no \u escape: the text is passed to osascript as an argument, word for word
+    calls = []
+
+    class Done:
+        returncode = 0
+    monkeypatch.setattr(b.sys, "platform", "darwin")
+    monkeypatch.setattr(b, "NOTIFIER", tmp_path / "missing.app")
+    monkeypatch.setattr(b.subprocess, "run", lambda command, **k: calls.append(command) or Done())
+    for message, shown in ((b.notice_text("done", "fr", title='Les "Misérables"\n\\'), 'Le livre audio « Les "Misérables" \\ » est prêt.'),
+                           ("-e quoi", "\u200b-e quoi")):
+        calls.clear()
+        REAL_NOTIFY(message)
+        (command,) = calls
+        assert command[0] == "osascript" and command[-1] == shown
+        script = "\n".join(command[2:-1:2])
+        assert "\\u" not in script and "Mis" not in script and "argv" in script
+
+
 def test_system_language(monkeypatch):
     class Done:
         stdout = '(\n    "fr-FR",\n    "en-FR"\n)\n'
@@ -892,6 +913,39 @@ def test_status_says_when_a_book_can_be_played(app, tmp_path, monkeypatch):
         stop_server(url, thread, errors)
 
 
+def test_a_finished_book_added_again_cannot_be_played_while_waiting_or_read(app, tmp_path, monkeypatch):
+    # the same book added again (another voice): its finished row shares the folder that will be rewritten or trashed
+    queue_file, (out,) = queue_of(tmp_path, ("1", "Le Quai", "done"))
+    (out / "Le Quai.m4b").write_bytes(b"old audiobook, about to be rewritten")
+    items = json.loads(queue_file.read_text())
+    queue_file.write_text(json.dumps(items + [{**items[0], "id": "2", "status": "waiting"}]))
+    url, thread, errors = start_on(queue_file, monkeypatch)
+    try:
+        assert not errors, errors
+        assert [q["listen"] for q in call(url, "/status")[1]["queue"]] == [False, False]
+        assert listen(url, "1")[0] == 404
+        assert get(url, "/audio?id=1&f=Le%20Quai.m4b")[0] == 404
+    finally:
+        stop_server(url, thread, errors)
+
+
+def test_chapters_from_100_on_are_offered_in_order(app, tmp_path, monkeypatch):
+    queue_file, (out,) = queue_of(tmp_path, ("1", "Long", "done"))
+    for name in ("100 - Cent.m4a", "11 - Onze.m4a", "99 - Fin - ou presque.m4a", "101 - Cent un.m4a", "02 - Deux.m4a"):
+        (out / name).write_bytes(b"x")
+    url, thread, errors = start_on(queue_file, monkeypatch)
+    try:
+        assert not errors, errors
+        status, found = listen(url, "1")
+        assert status == 200 and found["chapters"] == [
+            {"title": "Deux", "file": "02 - Deux.m4a"}, {"title": "Onze", "file": "11 - Onze.m4a"},
+            {"title": "Fin - ou presque", "file": "99 - Fin - ou presque.m4a"},
+            {"title": "Cent", "file": "100 - Cent.m4a"}, {"title": "Cent un", "file": "101 - Cent un.m4a"}]
+        assert get(url, "/audio?id=1&f=100%20-%20Cent.m4a")[0] == 200
+    finally:
+        stop_server(url, thread, errors)
+
+
 def test_a_book_being_read_cannot_be_played(app):
     url = app["url"]
     clear_queue(url)
@@ -1098,10 +1152,11 @@ def reading(voice, model="pocket", lang="fr"):
     return b.reading_key(argparse.Namespace(model=model, voice=voice, speed=1.0, lang_code=None), lang)
 
 
-def made_folder(app, title, voice):
-    """A book's folder holding its first chapter, made with this voice."""
+def made_folder(app, title, voice, data: bytes):
+    """A book's folder, made by the page from this EPUB (its .source), holding its first chapter, made with this voice."""
     out = app["home"] / "Audiobooks" / title
     out.mkdir(parents=True, exist_ok=True)
+    (out / ".source.epub").write_bytes(data)
     (out / "01 - Premier.m4a").write_bytes(b"x")
     b.save_made_with(out, {"01 - Premier.m4a": reading(voice)})
     return out
@@ -1109,21 +1164,42 @@ def made_folder(app, title, voice):
 
 def test_open_says_which_voice_made_each_chapter(app):
     url = app["url"]
-    made_folder(app, "Faite avant", "juergen")
-    book = call(url, "/open", headers={"X-Name": "faite.epub"}, raw=epub_bytes(title="Faite avant"))[1]
+    data = epub_bytes(title="Faite avant")
+    made_folder(app, "Faite avant", "juergen", data)
+    book = call(url, "/open", headers={"X-Name": "faite.epub"}, raw=data)[1]
     assert book["out"] == "~/Audiobooks/Faite avant"
     assert [c["done"] for c in book["chapters"]] == [True, False, False]
-    assert book["chapters"][0]["made"] == {"model": "pocket", "voice": "juergen", "lang": "fr"}
+    assert book["chapters"][0]["made"] == {"model": "pocket", "voice": "juergen", "lang": "fr", "same": True}
     assert book["chapters"][1]["made"] is None
-    assert call(url, "/status")[1]["book_made"] == {"1": {"model": "pocket", "voice": "juergen", "lang": "fr"}}
+    assert call(url, "/status")[1]["book_made"] == {"1": {"model": "pocket", "voice": "juergen", "lang": "fr", "same": True}}
+    call(url, "/discard", {"ids": [book["id"]]})
+
+
+def test_the_server_says_whether_a_chapter_is_the_same_reading(app):
+    # the page shows "done" only for what run_book keeps: decided by the server, with every part of the reading key
+    url = app["url"]
+    data = epub_bytes(title="Faite ailleurs")
+    out = made_folder(app, "Faite ailleurs", "juergen", data)
+    files = {"01 - Premier.m4a": {**reading("juergen"), "lang": "fr-fr"},     # the command line, dc:language fr-FR
+             "02 - Second.m4a": {**reading("juergen"), "speed": 1.2},         # --speed 1.2: the page cannot choose it
+             "03 - Troisième.m4a": {**reading("juergen"), "lang_code": "f"}}   # --lang-code
+    for name in files:
+        (out / name).write_bytes(b"x")
+    b.save_made_with(out, files)
+    book = call(url, "/open", headers={"X-Name": "ailleurs.epub"}, raw=data)[1]
+    assert [c["made"] for c in book["chapters"]] == [
+        {"model": "pocket", "voice": "juergen", "lang": "fr", "same": True},
+        {"model": "pocket", "voice": "juergen", "lang": "fr", "same": False},
+        {"model": "pocket", "voice": "juergen", "lang": "fr", "same": False}]
+    assert [m["same"] for m in call(url, "/status")[1]["book_made"].values()] == [True, False, False]
     call(url, "/discard", {"ids": [book["id"]]})
 
 
 def test_queue_count_ignores_chapters_of_another_voice(app, tmp_path, monkeypatch):
     url = app["url"]
     clear_queue(url)
-    out = made_folder(app, "Autre voix", "a")
     data = epub_bytes(title="Autre voix")
+    out = made_folder(app, "Autre voix", "a", data)
     book = call(url, "/open", headers={"X-Name": "autre.epub"}, raw=data)[1]
     call(url, "/queue/add", {"id": book["id"], "chapters": [1, 2], "model": "pocket", "voice": "b", "lang": "fr"})
     assert call(url, "/status")[1]["queue"][0]["done"] == 0                  # chapter 1 will be read again with voice b

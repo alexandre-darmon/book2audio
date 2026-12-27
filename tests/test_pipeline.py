@@ -1225,16 +1225,64 @@ def test_default_out_resumes_an_old_page_folder(tmp_path):
     assert b.default_out(other) == root / "Tome 1 - Anne A"
 
 
+def tagged(path: Path, album: str, artist: str) -> None:
+    """A short audio file tagged as the command line tags a chapter."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run([FFMPEG, "-y", "-loglevel", "error", "-f", "lavfi", "-i", "anullsrc=r=24000:cl=mono", "-t", "0.2",
+                    "-c:a", "aac", *(x for k, v in (("album", album), ("artist", artist)) if v for x in ("-metadata", f"{k}={v}")),
+                    "-f", "mp4", str(path)], check=True)
+
+
 def test_default_out_old_command_line_folder():
     root = Path.home() / "Audiobooks"
-    (root / "Tome 1").mkdir(parents=True)
-    (root / "Tome 1" / "01 - Premier.m4a").write_bytes(b"x")
+    tagged(root / "Tome 1" / "01 - Premier.m4a", "Tome 1", "Anne A")
     (root / "Tome 1" / "Tome 1.m4b").write_bytes(b"x")
     assert b.default_out(tome(chapters=("Premier", "Second"))) == root / "Tome 1"
     assert b.default_out(tome("b", chapters=("Autre",))) == root / "Tome 1 - Anne A"
     (root / "Tome 2").mkdir()
     (root / "Tome 2" / "preview.m4a").write_bytes(b"x")                       # a preview only: free
     assert b.default_out(b.Book("Tome 2", "Anne A", "fr", [], key="b" * 16)) == root / "Tome 2"
+
+
+def test_an_old_command_line_folder_of_another_book_is_never_taken(tmp_path, voices, sandbox):
+    # same title, generic chapter names ("Chapitre 1"): the names alone do not tell whose folder it is
+    titles = ["Chapitre 1", "Chapitre 2", "Chapitre 3"]
+    dupont = make_epub(tmp_path / "a.epub", titles[:2], title="Tome 1", author="Dupont")
+    martin = make_epub(tmp_path / "b.epub", titles, title="Tome 1", author="Martin")
+    old = Path.home() / "Audiobooks" / "Tome 1"
+    b.run_book(dupont, [1, 2], "fr", make_args(), old)
+    for name in (b.MARKER, ".made-with.json"):           # read before the mark and the record existed
+        (old / name).unlink()
+    before = {p.name: p.read_bytes() for p in old.iterdir()}
+    assert b.folder_owner(old, martin) is False
+    out = b.default_out(martin)
+    assert out != old
+    b.run_book(martin, [1, 2, 3], "fr", make_args(), out)
+    assert {p.name: p.read_bytes() for p in old.iterdir()} == before          # Dupont's audio untouched
+    assert b.folder_owner(old, dupont) is True and b.default_out(dupont) == old   # its own book still finds it
+    # tags that cannot be read (WAV, a damaged file): in doubt, the folder is not reused
+    for p in old.glob("0*.m4a"):
+        p.write_bytes(b"not audio")
+    assert b.folder_owner(old, dupont) is False and b.default_out(dupont) != old
+
+
+def test_two_long_titles_never_share_an_audiobook_name():
+    title = "Le grand livre des histoires extraordinaires racontees aux enfants sages du soir"    # 81 characters
+    root = Path.home() / "Audiobooks"
+    for author in ("", "Anne A"):
+        first, second = (b.Book(title, author, "fr", [], key=k * 16) for k in "ab")
+        mark(b.default_out(first), "a")
+        out = b.default_out(second)
+        assert out != b.default_out(first)
+        assert b.m4b_name(title, out) != b.m4b_name(title, b.default_out(first)), out
+        mark(out, "b")
+        third = b.Book(title, author, "fr", [], key="a" + "c" * 15)          # its key starts like the first's
+        assert b.m4b_name(title, b.default_out(third)) not in {b.m4b_name(title, b.default_out(x)) for x in (first, second)}
+        for folder in root.iterdir():
+            for name in folder.iterdir():
+                name.unlink()
+            folder.rmdir()
+    assert b.m4b_name(title, Path("/elsewhere/any")) == b.safe_name(title) + ".m4b"     # a folder chosen with -o
 
 
 def test_default_out_reserved():
@@ -1330,14 +1378,17 @@ def test_same_voice_keeps_the_chapters_done(tmp_path, voices, sandbox):
     assert notes == []
 
 
-def test_another_voice_also_clears_chapters_not_chosen(tmp_path, voices, sandbox):
+def test_another_voice_also_reads_again_chapters_not_chosen(tmp_path, voices, sandbox):
     book = make_epub(tmp_path / "book.epub", TITLES)
     out = tmp_path / "out"
     b.run_book(book, [1, 2], "fr", make_args(voice="a"), out)
     b.run_book(book, [3], "fr", make_args(voice="b"), out)
-    assert not (out / CHAPTER_FILES[0]).exists() and not (out / CHAPTER_FILES[1]).exists()
-    assert [m["title"] for m in m4b_chapters(out / "Le Livre.m4b")] == ["Le fleuve"]     # never two voices in one book
-    assert list(made_with(out)) == [CHAPTER_FILES[2]]
+    assert set(CHAPTER_FILES[:2]) | {"Le Livre.m4b"} <= {p.name for p in trash().iterdir()}
+    # the chapters moved to the Trash are read again with voice b: never a book of only the chapter ticked now,
+    # never two voices in one book
+    assert chapters_said(book, voices.made[-1][0]) == [1, 2, 3]
+    assert [m["title"] for m in m4b_chapters(out / "Le Livre.m4b")] == TITLES
+    assert {k: v["voice"] for k, v in made_with(out).items()} == dict.fromkeys(CHAPTER_FILES, "b")
 
 
 @pytest.mark.parametrize("change", [{"speed": 1.2}, {"model": "kyutai"}])
@@ -1412,6 +1463,22 @@ def test_a_damaged_record_is_ignored(tmp_path, voices, sandbox, content):
     assert {k: v["voice"] for k, v in made_with(out).items()} == dict.fromkeys(CHAPTER_FILES[:2], "a")
 
 
+def test_a_region_in_the_language_is_the_same_reading(tmp_path, voices, sandbox):
+    # the command line reads "fr-fr" from dc:language fr-FR, the page sends "fr": the same voice, nothing thrown away
+    book = make_epub(tmp_path / "book.epub", TITLES)
+    out = tmp_path / "out"
+    b.run_book(book, [1, 2], "fr-fr", make_args(voice="estelle"), out)
+    assert {v["lang"] for v in made_with(out).values()} == {"fr"}
+    notes = b.run_book(book, [3], "fr", make_args(voice="estelle"), out)
+    assert notes == [] and not trash().exists()
+    assert chapters_said(book, voices.made[-1][0]) == [3]
+    assert [m["title"] for m in m4b_chapters(out / "Le Livre.m4b")] == TITLES
+    # a record written before the language was cut to two letters is the same reading too
+    b.save_made_with(out, {k: {**v, "lang": "fr-fr"} for k, v in made_with(out).items()})
+    assert b.run_book(book, [1, 2, 3], "fr", make_args(voice="estelle"), out) == [] and not trash().exists()
+    assert b.reading_key(make_args(voice="bf_emma", model="kokoro"), "en-gb")["lang"] == "en"
+
+
 def test_trash_falls_back_to_delete(tmp_path, voices, sandbox, monkeypatch):
     book = make_epub(tmp_path / "book.epub", TITLES[:2])
     out = tmp_path / "out"
@@ -1424,8 +1491,10 @@ def test_trash_falls_back_to_delete(tmp_path, voices, sandbox, monkeypatch):
         real(src, dst)
     monkeypatch.setattr(b.os, "replace", no_trash)
     b.run_book(book, [2], "fr", make_args(voice="b", no_m4b=True), out)
-    assert not (out / CHAPTER_FILES[0]).exists() and not list(trash().iterdir())
-    assert list(made_with(out)) == [CHAPTER_FILES[1]]
+    assert not list(trash().iterdir())                                        # deleted, not in the Trash
+    # the chapter deleted is read again with this voice, never left out of the book
+    assert {k: v["voice"] for k, v in made_with(out).items()} == dict.fromkeys(CHAPTER_FILES[:2], "b")
+    assert chapters_said(book, voices.made[-1][0]) == [1, 2]
 
 
 def test_the_reading_key_names_a_model_as_the_page_does():
@@ -1525,6 +1594,24 @@ def test_a_voice_that_cannot_load_says_what_to_do(tmp_path, voices, sandbox, mon
         with pytest.raises(b.VoiceCouldNotStart) as caught:
             b.run_book(book, [1], "fr", make_args(), tmp_path / "out")
         assert b.plain_failure(caught.value) == expected
+
+
+def test_a_voice_that_cannot_load_in_a_comparison_or_a_preview_says_so(tmp_path, voices, sandbox, monkeypatch):
+    # not "An unexpected problem stopped this book": no book is read, the voice model did not start
+    def cannot_load(args, language):
+        raise ValueError("weights missing")
+    monkeypatch.setattr(b, "make_synth", cannot_load)
+    book = make_epub(tmp_path / "book.epub", TITLES)
+    rows = b.run_compare(book.chapters[0], "fr", make_args(), tmp_path / "cmp", models=["pocket"])
+    assert rows[0]["error"] == b.VOICE_DID_NOT_START
+    with pytest.raises(b.VoiceCouldNotStart) as caught:
+        b.run_preview(book, 1, "fr", make_args(), tmp_path / "pre")
+    assert b.plain_failure(caught.value) == b.VOICE_DID_NOT_START
+    shown = []
+    monkeypatch.setattr(b, "VOICE_DIR", tmp_path / "voices")
+    monkeypatch.setattr(b.REPORT, "voices", lambda *a: shown.append(a))
+    b.run_voice_samples("pocket", "fr", ["alba"], make_args())
+    assert any(len(a) > 4 and a[4].startswith("VoiceCouldNotStart") and "weights missing" in a[4] for a in shown), shown
 
 
 @pytest.mark.parametrize("ending, expected", [("os._exit(1)", b.VoiceCouldNotStart), ("os.kill(os.getpid(), signal.SIGKILL)", MemoryError)])
