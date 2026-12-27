@@ -20,6 +20,7 @@ One goal: French audiobooks that sound read, made on your own Mac, with an insta
 - Interface in French or English, following the browser's language
 - Starts without a Terminal window after install
 - Your own voice: record 15 seconds and have books read with it (Chatterbox), to be confirmed on a real Mac
+- Pronunciation: the names of a book listed, heard and corrected before the reading, and reused in the other volumes of the series
 - PDF books: chapters from the bookmarks or the headings, without running heads, page numbers or footnotes
 
 ## Next
@@ -28,7 +29,7 @@ One goal: French audiobooks that sound read, made on your own Mac, with an insta
 2. **Finish the benchmark.** Audio samples for each model in the repo, speeds for Kokoro and Kyutai TTS, and results from Macs other than a 32 GB M6. Run `book2audio --demo` and share the BENCHMARK file.
 3. **Confirm Kyutai TTS on a real Mac**, then decide whether it replaces Voxtral 4-bit for French.
 4. **English as good as French.** Compare Kokoro and Voxtral 4-bit by ear on English books.
-5. **Reading rules, round two.** Numbers and dates in full, foreign words, names.
+5. **Reading rules, round two.** Numbers and dates in full, foreign words.
 
 ## Later
 

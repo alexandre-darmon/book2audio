@@ -40,6 +40,7 @@ import sys
 import tempfile
 import threading
 import time
+import unicodedata
 import webbrowser
 import xml.etree.ElementTree as ET
 import zipfile
@@ -1279,13 +1280,17 @@ _EN_WORDS = [(r"\b(Mr|Mrs|Ms|Dr|St|Jr|Sr|vs)\.", r"\1"), (r"\be\.g\.,?", "for ex
 _PARTS = r"chapitre|livre|partie|tome|acte|scène|volume|chant|chapter|book|part|act|scene"
 
 
+def in_capitals(text: str) -> bool:
+    return len(text) < 120 and bool(re.search(r"[A-ZÀ-Ý]{2}", text)) and not re.search(r"[a-zà-ÿ]", text)
+
+
 def prepare_text(text: str, language: str = "fr") -> str:
     """Rewrite nothing: only spell out what a narrator would say differently from what is printed."""
     french, english = language.startswith("fr"), language.startswith("en")
     text = re.sub(r"(?<=[\w»”\"'.,;:!?])\s?\[\d+\]", "", text)          # [12] footnote calls
     text = re.sub(r"(?<![\d\s]m)(?<![\d\s]km)(?<![\d\s]cm)(?<=[^\W\d])[¹²³⁴⁵⁶⁷⁸⁹⁰]+|(?<=\w)\*+", "", text)   # word¹, word*, not 2 m²
     text = text.replace("...", "…")
-    if len(text) < 120 and re.search(r"[A-ZÀ-Ý]{2}", text) and not re.search(r"[a-zà-ÿ]", text):
+    if in_capitals(text):
         # A line in capitals is a heading, not an acronym to spell out. Roman numerals keep their capitals.
         text = " ".join(w if re.fullmatch(r"[IVXL]{2,}", w.strip(".,:;")) and roman(w.strip(".,:;")) or w in ("I", "V", "X") else w.lower()
                         for w in text.split())
@@ -1446,6 +1451,90 @@ def split_paragraph(text: str, max_chars: int = MAX_CHARS) -> list[str]:
         else:
             chunks.append(p)
     return chunks
+
+
+# ---- Names: what the reader wrote about how to say them. The book itself is never rewritten ----
+_NAME = re.compile(r"(?:(?<=[^\W\d_]['’])|(?<![\w'’]))[A-ZÀ-Ý][^\W\d_]*(?:(?:-(?=[A-ZÀ-Ý])|['’](?=[^\W\d_]{3}))[^\W\d_]+)*")
+_ELISION = re.compile(r"(?:[LDJMTSNC]|Qu|Jusqu|Lorsqu|Puisqu|Quoiqu)['’](?=[^\W\d_])")
+_NOT_NAMES = set("Monsieur Messieurs Madame Mesdames Mademoiselle Mesdemoiselles Monseigneur Mme Mmes Mlle Mlles Mgr Dr Pr Me St Ste "
+                 "Ier Ire Mr Mrs Ms Jr Sr Mister".split())
+MAX_NAMES = 80                   # shown in the page: past the most frequent ones, a name is hardly heard
+
+
+def find_names(texts: list[str], at_least: int = 3) -> list[tuple[str, int]]:
+    """The names said often in these paragraphs, most frequent first, with how many times.
+
+    A capital says nothing at the start of a sentence, so a word counts as a name when it has one inside
+    a sentence too, and is not mostly an ordinary word of the book ("le Roi", when "roi" is everywhere)."""
+    inside: dict[str, int] = {}
+    total: dict[str, int] = {}
+    lower: dict[str, int] = {}
+    for text in texts:
+        text = unicodedata.normalize("NFC", text)
+        for word in re.findall(r"[^\W\d_]+(?:-[^\W\d_]+)*", text):
+            if word[0].islower():
+                lower[word] = lower.get(word, 0) + 1
+        if in_capitals(text):                        # a heading: everything has a capital
+            continue
+        for m in _NAME.finditer(text):
+            name, at = m.group(), m.start()
+            if elided := _ELISION.match(name):       # "L'Empire", "D'Artagnan": the name comes after
+                name, at = name[elided.end():], at + elided.end()
+            if len(name) < 2 or name.isupper() or not name[0].isupper() or name in _NOT_NAMES or re.fullmatch(r"[IVXLC]+e", name):
+                continue
+            total[name] = total.get(name, 0) + 1
+            before = text[:at].rstrip()
+            if before and (before[-1] not in ".!?…:;«»“”\"—–-*•([" or before[-1] == "." and NOT_A_SENTENCE_END.search(before)):
+                inside[name] = inside.get(name, 0) + 1
+    names = [(name, n) for name, n in total.items()
+             if inside.get(name, 0) >= at_least and lower.get(name.lower(), 0) < inside[name]]
+    return sorted(names, key=lambda x: (-x[1], x[0]))
+
+
+def clean_words(words) -> dict[str, str]:
+    """Corrections as they may be used: {the name as printed: how to say it}. What says nothing is left out."""
+    kept = {}
+    for name, said in (words.items() if isinstance(words, dict) else ()):
+        if not isinstance(name, str) or not isinstance(said, str):
+            continue
+        name, said = (_clean(unicodedata.normalize("NFC", re.sub(r"[\x00-\x1f]", " ", t)))[:200].strip() for t in (name, said))
+        if re.search(r"\w", name) and re.search(r"\w", said) and name != said:
+            kept[name] = said
+    return kept
+
+
+@functools.lru_cache(maxsize=16)
+def _words_pattern(names: tuple[str, ...], any_case: bool) -> re.Pattern:
+    """One group per name, tried in the order given: "Locke Lamora" must come before "Locke"."""
+    def one(name: str) -> str:
+        body = r"\s+".join(re.sub(r"['’]", "['’]", re.escape(part)) for part in name.split())
+        return (r"(?<!\w)" if re.match(r"\w", name) else "") + body + (r"(?!\w)" if re.search(r"\w$", name) else "")
+    return re.compile("|".join(f"({one(n)})" for n in names), re.I if any_case else 0)
+
+
+def say_names(text: str, words: dict[str, str], heading: bool = False, used: set[str] | None = None) -> str:
+    """The passage as the voice must say it: each corrected name, as a whole word, replaced by how to say it.
+
+    Capitals count, so that a correction for Rose leaves a rose alone; LOCKE, shouted, is still Locke. In a
+    heading printed in capitals (prepare_text gives it in small letters) they say nothing and do not count.
+    One pass: what is put in is not corrected again."""
+    if not words:
+        return text
+    spelled = {name: name for name in words}         # as it may be printed: the name it is in words
+    if not heading:
+        for name in words:
+            if sum(c.isalpha() for c in name) > 1:
+                spelled.setdefault(name.upper(), name)
+    order = sorted(spelled, key=lambda n: (-len(n), n))
+    pattern = _words_pattern(tuple(order), heading)
+
+    def said(m):
+        name = spelled[order[m.lastindex - 1]]
+        if used is not None:
+            used.add(name)
+        return words[name]
+    out, n = pattern.subn(said, unicodedata.normalize("NFC", text))
+    return out if n else text
 
 
 # --------------------------------------------------------------------------
@@ -2022,14 +2111,19 @@ CHARS_PER_FRAME = 1.4            # Voxtral makes 12.5 frames a second and says a
 
 
 def build_script(chapter: Chapter, read_title: bool, language: str = "fr", plain: bool = False,
-                 max_chars: int = MAX_CHARS) -> list[tuple[str, float]]:
-    """The chapter as a list of (passage to read, silence after it)."""
+                 max_chars: int = MAX_CHARS, words: dict[str, str] | None = None, used: set[str] | None = None) -> list[tuple[str, float]]:
+    """The chapter as a list of (passage to read, silence after it).
+
+    words: how to say some names. The passages are cut before they are replaced, so the script has the same
+    passages and silences with and without them. used: receives the names found in the chapter."""
     say = (lambda t: t) if plain else (lambda t: prepare_text(t, language))
+    named = lambda passage, printed: say_names(passage, words or {}, in_capitals(printed) and not plain, used)
     script: list[tuple[str, float]] = []
     if read_title and chapter.named:
         title = say(spoken_title(chapter.title, language) if not plain else chapter.title).strip()
         if re.search(r"\w", title):
-            script.append((title if re.search(r"[.!?…]$", title) else title.rstrip(".:;,—–- ") + ".", PAUSE_TITLE))
+            title = title if re.search(r"[.!?…]$", title) else title.rstrip(".:;,—–- ") + "."
+            script.append((named(title, chapter.title), PAUSE_TITLE))
     for paragraph in chapter.paragraphs:
         if not re.search(r"\w", paragraph):          # "* * *": a scene break is a longer silence, not words
             if script:
@@ -2039,7 +2133,7 @@ def build_script(chapter: Chapter, read_title: bool, language: str = "fr", plain
         for line in ([paragraph] if plain else re.split(DIALOGUE_TURN, paragraph)):
             chunks = [c for c in split_paragraph(say(line), max_chars) if re.search(r"\w", c)]
             for i, chunk in enumerate(chunks):
-                script.append((chunk, PAUSE_PARAGRAPH if i == len(chunks) - 1 else PAUSE_SENTENCE))
+                script.append((named(chunk, line), PAUSE_PARAGRAPH if i == len(chunks) - 1 else PAUSE_SENTENCE))
     if script:                                       # the chapter ends: a longer silence before the next one
         script[-1] = (script[-1][0], max(script[-1][1], PAUSE_CHAPTER))
     return script
@@ -2059,6 +2153,10 @@ def spoken_title(title: str, language: str = "fr") -> str:
         word = (fr_number(n) if language.startswith("fr") else str(n)).capitalize()
         return part.replace(bare, word, 1)
     return ". ".join(say(part) for part in title.split(". "))     # "Première partie. I"
+
+
+def said_mark(passages: list[str]) -> str:
+    return hashlib.sha256("\n".join(passages).encode("utf-8", "surrogatepass")).hexdigest()[:16]
 
 
 def script_chars(script: list[tuple[str, float]]) -> int:
@@ -2167,8 +2265,10 @@ def voice_gave_up(failed: int) -> str:
 
 
 def render_chapter(synth, script: list[tuple[str, float]], pcm: Path, tracker: Tracker | None = None, resume: bool = True,
-                   between=None):
+                   between=None, said: list[str] | None = None):
     """Read one chapter into a raw audio file, passage by passage.
+
+    said: the same passages with the corrected names, as the voice must say them.
 
     After every passage the position is saved next to the audio, so an
     interrupted chapter continues where it stopped instead of starting over.
@@ -2179,12 +2279,24 @@ def render_chapter(synth, script: list[tuple[str, float]], pcm: Path, tracker: T
     key = f"{getattr(synth, 'key', '')}|{len(script)}|{script_chars(script)}"
     start, size, rate = 0, 0, 0
     levelled = True
+    printed = [text for text, _ in script]
+    said = said or printed
+
+    def position(done: int) -> dict:
+        """Where the reading is. The key counts characters, and "Loque" has as many as "Locke": what was really
+        said so far is kept too, but only when a name was corrected in it."""
+        state = {"key": key, "done": done, "bytes": size, "rate": rate or synth.sample_rate, "levelled": levelled}
+        return {**state, "said": said_mark(said[:done])} if said[:done] != printed[:done] else state
     if resume and pcm.exists() and state_file.exists():
         try:
             saved = json.loads(state_file.read_text())
             if saved["key"] == key and pcm.stat().st_size >= saved["bytes"]:   # same text, same voice
-                start, size, rate = saved["done"], saved["bytes"], saved["rate"]
-                levelled = saved.get("levelled", False)     # begun before passages were levelled: go on the same way
+                done = saved["done"]
+                if saved.get("said") == (said_mark(said[:done]) if said[:done] != printed[:done] else None):
+                    start, size, rate = done, saved["bytes"], saved["rate"]
+                    levelled = saved.get("levelled", False)     # begun before passages were levelled: go on the same way
+                else:
+                    REPORT.log("   a name already read in this chapter is now said another way: the chapter starts again")
         except (ValueError, KeyError, OSError):
             pass
     if start:
@@ -2194,7 +2306,7 @@ def render_chapter(synth, script: list[tuple[str, float]], pcm: Path, tracker: T
     new_samples = 0
     failed = 0                                       # passages in a row the voice could not read
     before_failing = (start, size)                   # where the run of failures began
-    with open(pcm, "r+b" if start else "wb") as out, ReadAhead(synth, [text for text, _ in script[start:]]) as voice:
+    with open(pcm, "r+b" if start else "wb") as out, ReadAhead(synth, said[start:]) as voice:
         out.truncate(size)                           # drop a passage that was cut mid-write
         out.seek(size)
         for i, (text, pause) in enumerate(script[start:], start + 1):
@@ -2215,8 +2327,7 @@ def render_chapter(synth, script: list[tuple[str, float]], pcm: Path, tracker: T
                     done, size = before_failing
                     out.truncate(size)
                     tmp = state_file.with_suffix(".json.tmp")
-                    tmp.write_text(json.dumps({"key": key, "done": done, "bytes": size, "rate": rate or synth.sample_rate,
-                                               "levelled": levelled}))
+                    tmp.write_text(json.dumps(position(done)))
                     tmp.replace(state_file)
                     del SKIPPED[-failed:]
                     raise ReadingError(voice_gave_up(failed))
@@ -2234,7 +2345,7 @@ def render_chapter(synth, script: list[tuple[str, float]], pcm: Path, tracker: T
                 size += 2 * len(data)
                 new_samples += len(data)
                 tmp = state_file.with_suffix(".json.tmp")
-                tmp.write_text(json.dumps({"key": key, "done": i, "bytes": size, "rate": rate, "levelled": levelled}))
+                tmp.write_text(json.dumps(position(i)))
                 tmp.replace(state_file)
             if tracker:
                 tracker.add(len(text), voice.chars_ahead())
@@ -2304,8 +2415,9 @@ def run_ffmpeg(command: list[str]) -> None:
         raise subprocess.CalledProcessError(done.returncode, command, stderr=done.stderr)
 
 
-def encode(pcm: Path, rate: int, target: Path, tags: dict[str, str]) -> None:
-    """Raw audio -> final file. The raw file and its saved position are removed once the file is complete."""
+def encode(pcm: Path, rate: int, target: Path, tags: dict[str, str], keep_old: bool = False) -> None:
+    """Raw audio -> final file. The raw file and its saved position are removed once the file is complete.
+    keep_old: the file it replaces goes to the Trash, and only once the new one is ready."""
     tmp = target.with_name(".tmp-" + target.name)
     if target.suffix == ".wav":
         import numpy as np
@@ -2329,6 +2441,8 @@ def encode(pcm: Path, rate: int, target: Path, tags: dict[str, str]) -> None:
         except BaseException:
             tmp.unlink(missing_ok=True)
             raise
+    if keep_old and target.exists():
+        to_trash(target)
     tmp.replace(target)                              # a half-written file is never left behind
     pcm.unlink()
     pcm.with_suffix(".json").unlink(missing_ok=True)
@@ -2877,12 +2991,107 @@ def load_read_again(out_dir: Path) -> set[int]:
     return {n for n in again if isinstance(n, int) and not isinstance(n, bool)} if isinstance(again, list) else set()
 
 
-def save_made_with(out_dir: Path, files: dict[str, dict], again: set[int] | None = None) -> None:
+def load_said(out_dir: Path) -> dict[str, dict[str, str]]:
+    """The corrected names each finished chapter file was read with. Not in its reading key: another key sends
+    the whole book to the Trash, which a name must never do."""
+    said = _made_record(out_dir).get("words")
+    return {k: clean_words(v) for k, v in said.items()} if isinstance(said, dict) else {}
+
+
+def save_made_with(out_dir: Path, files: dict[str, dict], again: set[int] | None = None,
+                   said: dict[str, dict[str, str]] | None = None) -> None:
     if again is None:
         again = load_read_again(out_dir)
+    if said is None:
+        said = load_said(out_dir)
+    said = {k: v for k, v in said.items() if v and k in files}
     tmp = out_dir / (MADE_WITH + ".tmp")
-    tmp.write_text(json.dumps({"version": 1, "files": files, "again": sorted(again)}, ensure_ascii=False, indent=1))
+    tmp.write_text(json.dumps({"version": 1, "files": files, "again": sorted(again), **({"words": said} if said else {})},
+                              ensure_ascii=False, indent=1))
     tmp.replace(out_dir / MADE_WITH)
+
+
+WORDS_FILE = ".pronunciation.json"               # in a book's folder: how to say its names, {"Locke": "Loque"}
+
+
+def load_words(folder: Path) -> dict[str, str]:
+    try:
+        saved = json.loads((folder / WORDS_FILE).read_text(encoding="utf-8"))
+        return clean_words(saved.get("words"))
+    except (OSError, ValueError, AttributeError):
+        return {}
+
+
+def save_words(folder: Path, book: Book, words: dict[str, str]) -> dict[str, str]:
+    """Kept with the book, with what it takes to offer them for the other volumes of its series."""
+    words = clean_words(words)
+    if not words:
+        (folder / WORDS_FILE).unlink(missing_ok=True)
+        return words
+    folder.mkdir(parents=True, exist_ok=True)
+    claim_folder(folder, book)
+    tmp = folder / (WORDS_FILE + ".tmp")
+    tmp.write_text(json.dumps({"version": 1, "title": book.title, "author": book.author, "series": book.series, "words": words},
+                              ensure_ascii=False, indent=1), encoding="utf-8")
+    tmp.replace(folder / WORDS_FILE)
+    return words
+
+
+def _plain_words(text) -> list[str]:
+    """"Lynch, Scott" and "Scott Lynch" are one author, "L'Assassin Royal" and "L’assassin royal" one series."""
+    text = unicodedata.normalize("NFD", str(text or "").lower())
+    return sorted(re.findall(r"[^\W_]+", "".join(c for c in text if not unicodedata.combining(c))))
+
+
+def words_of_other_volumes(book: Book, folder: Path, words: dict[str, str]) -> tuple[dict[str, str], list[str]]:
+    """The corrections made for other books of the same series, or of the same author (few ebooks name their series),
+    for the names that are in this book and not corrected yet. Returns them with the titles they come from."""
+    author, series = _plain_words(book.author), _plain_words(book.series)
+    found = []
+    for path in {p for root in (Path.home() / "Audiobooks", folder.parent) for p in root.glob(f"*/{WORDS_FILE}")}:
+        try:
+            other = json.loads(path.read_text(encoding="utf-8"))
+            its_author, its_series = _plain_words(other.get("author")), _plain_words(other.get("series"))
+            same_author = bool(author) and author == its_author
+            same_series = bool(series) and series == its_series and (same_author or not author or not its_author)
+            if path.parent != folder and (same_series or same_author):
+                found.append((not same_series, -path.stat().st_mtime, str(other.get("title") or path.parent.name), clean_words(other.get("words"))))
+        except (OSError, ValueError, AttributeError):
+            continue
+    offered: dict[str, str] = {}
+    titles: list[str] = []
+    text = None
+    for _, _, title, its in sorted(found, key=lambda f: f[:3]):      # the series first, then the last corrected
+        its = {n: s for n, s in its.items() if n not in words and n not in offered}
+        if its and text is None:
+            text = "\n".join(p for c in book.chapters for p in [c.title, *c.paragraphs])
+        used: set[str] = set()
+        say_names(text or "", its, used=used)
+        if used:
+            offered.update({n: s for n, s in its.items() if n in used})
+            titles.append(title)
+    return offered, titles
+
+
+def read_the_old_way(book: Book, out_dir: Path, language: str, args, words: dict[str, str], fmt: str = "m4a") -> list[int]:
+    """The finished chapters whose names are not said as they would be now: corrected, or corrected otherwise, since."""
+    said = load_said(out_dir)
+    if not words and not said:
+        return []
+    old = []
+    for n, chapter in enumerate(book.chapters, 1):
+        path = chapter_target(out_dir, n, chapter, fmt)
+        if path.exists() and said.get(path.name, {}) != words_in(chapter, language, args, words):
+            old.append(n)
+    return old
+
+
+def words_in(chapter: Chapter, language: str, args, words: dict[str, str]) -> dict[str, str]:
+    """The corrections that change something in this chapter."""
+    used: set[str] = set()
+    if any(say_names(t, words, heading=True) != t for t in [chapter.title, *chapter.paragraphs]):     # quick: most have none
+        build_script(chapter, not args.no_titles, language, args.plain, words=words, used=used)
+    return {n: s for n, s in words.items() if n in used}
 
 
 def to_trash(path: Path) -> None:
@@ -3077,12 +3286,36 @@ def run_preview(book: Book, chapter_number: int, language: str, args, out_dir: P
     sample = sample_of(book, chapter_number)
     target = out_dir / f"preview.{fmt}"
     pcm = out_dir / ".tmp-preview.pcm"
-    script = build_script(sample, not args.no_titles, language, args.plain)
+    script = build_script(sample, not args.no_titles, language, args.plain, words=load_words(out_dir))
     synth = start_voice(args, language)
     _, _, rate = render_chapter(synth, script, pcm, Tracker(script_chars(script)), resume=False)
     encode(pcm, rate, target, {"title": "Preview"})
     REPORT.log(f"Preview written to {target}")
     return target
+
+
+def name_sentence(book: Book, name: str) -> str:
+    """A sentence of the book with this name in it. A voice says a word alone badly, and not as it will in the book."""
+    best = ""
+    for text in (p for c in book.chapters for p in c.paragraphs):
+        if say_names(text, {name: "\x00"}) == text:
+            continue
+        for sentence in re.split(r"(?<=[.!?…»])\s+(?=[«“\"—–A-ZÀ-Ý])", text):
+            if "\x00" in say_names(sentence, {name: "\x00"}) and len(sentence) <= 200:
+                if 30 <= len(sentence) <= 110:
+                    return sentence
+                best = best if best and abs(len(best) - 70) <= abs(len(sentence) - 70) else sentence
+    return best or name + "."
+
+
+def run_name(name: str, sentence: str, words: dict[str, str], language: str, args, target: Path) -> None:
+    """One name, in a sentence of the book, as the voice will say it."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    script = build_script(Chapter("", [sentence]), False, language, args.plain, words=words)
+    synth = start_voice(args, language)
+    pcm = target.with_name(f".tmp-{target.stem}.pcm")
+    _, _, rate = render_chapter(synth, script, pcm, None, resume=False)
+    encode(pcm, rate, target, {"title": name})
 
 
 # The voices offered for each model and language: (id for the model, name shown, short note).
@@ -3514,7 +3747,7 @@ def run_compare(sample: Chapter, language: str, args, out_dir: Path, models: lis
     """Read the same one-minute passage with several models, and time each one on this machine."""
     fmt = pick_format(args.format)
     out_dir.mkdir(parents=True, exist_ok=True)
-    script = build_script(sample, not args.no_titles, language, args.plain)
+    script = build_script(sample, not args.no_titles, language, args.plain, words=load_words(out_dir))
     results: list[dict] = []
     for model in models or compare_list(language):
         row = {"model": model, "label": MODEL_LABELS.get(model, model), "file": "", "error": ""}
@@ -3740,11 +3973,23 @@ def run_book(book: Book, selection: list[int], language: str, args, out_dir: Pat
     # The chapters just moved to the Trash are read again too: a book is never rebuilt from only the chapters ticked now.
     if trashed:
         selection = sorted(set(selection) | set(trashed))
-    todo = [n for n in selection if not chapter_target(out_dir, n, book.chapters[n - 1], fmt).exists()]
+    # A name corrected since: the chapters already read are kept, unless they were asked for again.
+    words = load_words(out_dir)
+    old_way = read_the_old_way(book, out_dir, language, args, words, fmt)
+    asked = selection if getattr(args, "say_again", False) else getattr(args, "reread", None) or []
+    reread = {n for n in old_way if n in asked and n in selection}
+    if kept := [n for n in old_way if n not in reread]:
+        REPORT.log(f"{len(kept)} finished chapter{'s say' if len(kept) > 1 else ' says'} a corrected name the old way, and "
+                   f"{'are' if len(kept) > 1 else 'is'} kept: {', '.join(map(str, kept))}. To read "
+                   f"{'them' if len(kept) > 1 else 'it'} again: --say-again, or tick {'them' if len(kept) > 1 else 'it'} in the page.")
+    todo = [n for n in selection if n in reread or not chapter_target(out_dir, n, book.chapters[n - 1], fmt).exists()]
     for n in selection:
         if n not in todo:
             REPORT.log(f"[{n}/{len(book.chapters)}] {book.chapters[n - 1].title}: already done, skipping")
     scripts = {n: build_script(book.chapters[n - 1], read_titles, language, args.plain) for n in todo}
+    used: dict[int, set[str]] = {n: set() for n in todo}
+    said = {n: [t for t, _ in build_script(book.chapters[n - 1], read_titles, language, args.plain, words=words, used=used[n])]
+            for n in todo} if words else {}
     REPORT.plan([{"n": n, "title": book.chapters[n - 1].title, "chars": book.chapters[n - 1].chars, "done": n not in todo}
                  for n in selection])
     if todo:
@@ -3787,14 +4032,16 @@ def run_book(book: Book, selection: list[int], language: str, args, out_dir: Pat
     encoder = ThreadPoolExecutor(max_workers=1, thread_name_prefix="encode")
     pending: list = []                               # (chapter number, its encoding)
 
-    def encode_timed(pcm, rate, target, tags):
+    def encode_timed(pcm, rate, target, tags, its_words):
         with TIMINGS.time("encode"):
-            encode(pcm, rate, target, tags)
+            # a chapter read again for a name: the old one is kept until the new one is ready, then goes to the Trash
+            encode(pcm, rate, target, tags, **({"keep_old": True} if target.exists() else {}))
         # Only this one encoding thread writes the record during a run; a failed encoding records nothing.
         made = load_made_with(out_dir)
         made[target.name] = key
         number = target.name.split(" - ", 1)[0]       # "02 - Le fleuve.m4a": chapter 2 is read again
-        save_made_with(out_dir, made, load_read_again(out_dir) - ({int(number)} if number.isdigit() else set()))
+        save_made_with(out_dir, made, load_read_again(out_dir) - ({int(number)} if number.isdigit() else set()),
+                       {**load_said(out_dir), target.name: its_words})
 
     def finish_pending(wait: bool = True) -> None:
         """The chapters written so far are said to be finished; an encoding that failed stops the reading now."""
@@ -3834,7 +4081,8 @@ def run_book(book: Book, selection: list[int], language: str, args, out_dir: Pat
                 REPORT.chapter(n)
                 pcm = out_dir / f".tmp-{n:02d}.pcm"
                 chapter_from, read_before = time.time(), tracker.read
-                _, seconds, rate = render_chapter(synth, scripts[n], pcm, tracker, between=lambda: finish_pending(wait=False))
+                _, seconds, rate = render_chapter(synth, scripts[n], pcm, tracker, between=lambda: finish_pending(wait=False),
+                                                  **({"said": said[n]} if words else {}))
                 audio_seconds += seconds
                 finish_pending()
                 pace = paces.setdefault(getattr(synth, "reading_by", 1), [0, 0.0])
@@ -3843,7 +4091,8 @@ def run_book(book: Book, selection: list[int], language: str, args, out_dir: Pat
                 pending.append((n, encoder.submit(encode_timed, pcm, rate, chapter_target(out_dir, n, chapter, fmt),
                                                   {"title": chapter.title, "album": book.title, "artist": book.author,
                                                    "track": str(n), "genre": "Audiobook", "date": book.year,
-                                                   "album_artist": book.author})))
+                                                   "album_artist": book.author},
+                                                  {w: words[w] for w in sorted(used[n])})))
             finish_pending()
         except (Stopped, KeyboardInterrupt):
             settle()                                 # the chapter read just before is still written
@@ -3933,6 +4182,26 @@ def open_book(path: Path, min_chars: int) -> Book:
     return book
 
 
+def change_names(book: Book, out_dir: Path, args) -> None:
+    """The command line's --say, --say-series and --names."""
+    words = before = load_words(out_dir)
+    offered, titles = words_of_other_volumes(book, out_dir, words)
+    if args.say_series:
+        words = {**words, **offered}
+    for name, said in (pair.split("=", 1) for pair in args.say or []):
+        words = {n: s for n, s in words.items() if n != _clean(name)} | {name: said}
+    if clean_words(words) != before:
+        words = save_words(out_dir, book, words)
+    if words:
+        print("Names said another way: " + ", ".join(f"{n} → {s}" for n, s in words.items()))
+    if offered and not args.say_series:
+        print(f"Already corrected in {', '.join(titles)}: " + ", ".join(f"{n} → {s}" for n, s in offered.items())
+              + ". Add --say-series to reuse them.")
+    if args.names:
+        for name, n in find_names([p for c in book.chapters for p in c.paragraphs])[:MAX_NAMES]:
+            print(f"  {n:5d}  {name}" + (f" → {words[name]}" if name in words else ""))
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Turn an ebook into one audio file per chapter, with a local voice model.")
     ap.add_argument("book", type=Path, nargs="?", help="EPUB, AZW3, MOBI or PDF file without DRM")
@@ -3961,7 +4230,17 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--min-chars", type=int, default=500, help="skip sections shorter than this (cover, copyright...)")
     ap.add_argument("--no-titles", action="store_true", help="do not read chapter titles aloud")
     ap.add_argument("--plain", action="store_true", help="read the text exactly as printed, without the reading rules (abbreviations, Roman numerals...)")
+    ap.add_argument("--names", action="store_true", help="show the names said often in the book, and how they are said, and stop")
+    ap.add_argument("--say", action="append", metavar="NAME=SOUND",
+                    help='how to say a name, e.g. --say "Locke=Loque"; can be repeated, kept with the book; "Locke=" removes it')
+    ap.add_argument("--say-series", action="store_true",
+                    help="reuse the names corrected in the other books of the series, or of the author")
+    ap.add_argument("--say-again", action="store_true",
+                    help="read again the finished chapters that say a corrected name the old way (otherwise they are kept)")
     args = ap.parse_args(argv)
+    for pair in args.say or []:
+        if not re.search(r"\w[^=]*=", pair):
+            ap.error(f'--say "{pair}": write the name, an equals sign, and how to say it, e.g. --say "Locke=Loque".')
 
     if args.check:
         print_check((args.lang or "fr").lower())
@@ -3972,6 +4251,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.voice_samples:
         run_all_voice_samples(args)
         return 0
+    if (args.ui or args.book is None) and (args.say or args.names or args.say_series or args.say_again):
+        ap.error('--say, --names, --say-series and --say-again go with a book: book2audio book.epub --say "Locke=Loque".')
     if args.ui or args.book is None:
         return serve_ui(args)
     if not args.book.exists():
@@ -4003,6 +4284,9 @@ def main(argv: list[str] | None = None) -> int:
     if not selection:
         sys.exit(f"No chapter matches --chapters {args.chapters}: this book has chapters 1 to {len(book.chapters)}.")
     out_dir = args.out or default_out(book)
+    change_names(book, out_dir, args)
+    if args.names:
+        return 0
     if args.compare:
         run_compare(sample_of(book, selection[0]), language, args, out_dir, [args.model] if args.model else None)
     elif args.preview:
@@ -4182,6 +4466,21 @@ PAGE = r"""<!doctype html>
   .q .mv { font-size:13px; }
   .tagk { color:var(--soft); font-size:11px; margin-left:8px; border:1px solid var(--line); border-radius:4px; padding:1px 6px; }
   .ch.done .tagk { color:var(--ok); border-color:color-mix(in srgb, var(--ok) 40%, var(--line)); }
+  #names { margin-top:16px; border:1px solid var(--line); border-radius:8px; background:var(--bg); font-size:13px; }
+  #names > summary { padding:10px 14px; cursor:pointer; border-radius:8px; } #names > summary:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
+  #names > summary b { font-weight:600; margin-right:8px; } #names > summary span, #names p { color:var(--soft); }
+  #nbody { padding:0 14px 14px; display:grid; gap:10px; } #nbody p { margin:0; max-width:68ch; }
+  #noffer { display:flex; gap:8px 12px; align-items:center; flex-wrap:wrap; padding:10px 12px; border-radius:8px; background:var(--raise); } #noffer.hide { display:none; }
+  #nofferlist { flex:1 1 240px; min-width:0; overflow-wrap:anywhere; }
+  #nlist { max-height:308px; overflow:auto; border:1px solid var(--line); border-radius:8px; } #nlist:empty { display:none; }
+  .nm { display:grid; grid-template-columns:28px minmax(0, 1fr) 52px minmax(0, 1.2fr); gap:10px; align-items:center; padding:5px 10px; border-bottom:1px solid var(--line); } .nm:last-child { border-bottom:0; }
+  .nm .play { width:28px; height:28px; padding:0; border-radius:50%; display:grid; place-items:center; }
+  .nm.playing .play { background:var(--accent); border-color:var(--accent); color:#fff; } .nm.busy .play svg { animation:turn .9s linear infinite; }
+  .nm .nn { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; } .nm.on .nn { font-weight:600; color:var(--accent-ink); } .nm .nc { color:var(--faint); font-size:12px; text-align:right; white-space:nowrap; }
+  #names input { font:inherit; font-size:13px; height:30px; padding:0 10px; border:1px solid var(--line); border-radius:6px; background:var(--raise); color:var(--ink); width:100%; min-width:0; }
+  #names input:focus-visible { outline:2px solid var(--accent); outline-offset:1px; } .nm.on input { border-color:var(--accent); }
+  #nadd { display:grid; grid-template-columns:minmax(0, 1fr) minmax(0, 1fr) auto; gap:8px; }
+  #oldsay { margin-top:10px; font-size:13px; } #oldsay button { margin-left:6px; }
   .icloud { display:flex; align-items:center; gap:8px; margin-top:14px; } .icloud.hide { display:none; }
   .info { position:relative; display:inline-flex; }
   .i { width:18px; height:18px; padding:0; border-radius:50%; font-size:11px; font-weight:700; font-style:italic; font-family:Georgia, serif; line-height:1; color:var(--soft); background:transparent; border-color:var(--faint); }
@@ -4293,6 +4592,14 @@ PAGE = r"""<!doctype html>
     </div>
     <div id="summary"></div>
     <p id="again" class="hide">Some chapters were made with another voice. With this voice the book is read again, and the old chapters go to the Trash.</p>
+    <div id="oldsay" class="hide"><span id="oldsaytext"></span><button type="button" id="oldsaybtn"></button></div>
+    <details id="names"><summary><b>Pronunciation</b><span id="ncount"></span></summary><div id="nbody">
+      <p>If the voice says a name badly, write it the way it sounds: Loque for Locke. Only the voice changes: the book's text and the chapter titles stay as they are.</p>
+      <div id="noffer" class="hide"><span>Already corrected in another book:</span><span id="nofferlist"></span><button type="button" id="nreuse">Reuse them</button></div>
+      <p id="nnote"></p>
+      <div id="nlist"></div>
+      <div id="nadd"><input type="text" id="nname" maxlength="100" placeholder="Another name or word" aria-label="Another name or word"><input type="text" id="nsay" maxlength="100" placeholder="How it sounds" aria-label="How it sounds"><button type="button" id="nsave">Add</button></div>
+    </div></details>
     <div class="pick"><h3>Chapters</h3><a id="all">All chapters</a><a id="todo">Only those not done</a><a id="none">None</a></div>
     <div id="chapters"></div>
     <div class="icloud" id="icloud"><label class="check"><input type="checkbox" id="iphone" checked> Also send it to my iPhone (iCloud Drive)</label>
@@ -4372,6 +4679,15 @@ const WORDS = { ...MODELS_FR,
   "That is more than a night.":"C'est plus d'une nuit.",
   "It carries on over the next nights: stop it in the morning and start it again in the evening, it resumes where it was.":
     "La lecture continue les nuits suivantes : arrêtez-la le matin et relancez-la le soir, elle reprend là où elle en était.",
+  "Pronunciation":"Prononciation", "Correct how names are said.":"Corriger la façon de dire les noms.", "Another name or word":"Un autre nom ou mot", "How it sounds":"Comment ça se dit",
+  "If the voice says a name badly, write it the way it sounds: Loque for Locke. Only the voice changes: the book's text and the chapter titles stay as they are.":
+    "Si la voix dit mal un nom, écrivez-le comme il se prononce : Loque pour Locke. Seule la voix change : le texte du livre et les titres des chapitres restent tels quels.",
+  "Already corrected in another book:":"Déjà corrigés dans un autre livre :", "Reuse them":"Les reprendre", "Names corrected in another book can be reused.":"Des noms corrigés dans un autre livre peuvent être repris.",
+  "Add":"Ajouter", "said as written":"dit comme écrit", "Looking for the names...":"Recherche des noms...", "No name comes back often in this book. You can add one below.":"Aucun nom ne revient souvent dans ce livre. Vous pouvez en ajouter un ci-dessous.",
+  "Names can be heard when nothing else is being read.":"Les noms s'écoutent quand rien d'autre n'est en cours de lecture.", "Saying a name":"Lecture d'un nom", "Write a name first.":"Écrivez d'abord un nom.", "This name is ready: press play.":"Ce nom est prêt : appuyez sur lecture.",
+  "Press play to hear a name in a sentence of the book, with the chosen voice.":"Appuyez sur lecture pour entendre un nom dans une phrase du livre, avec la voix choisie.",
+  "old pronunciation":"ancienne prononciation", "Read it again":"Le relire", "Read them again":"Les relire", "Keep it as it is":"Le garder tel quel", "Keep them as they are":"Les garder tels quels",
+  "1 finished chapter says a corrected name the old way. It is kept.":"Un chapitre terminé dit encore un nom à l'ancienne façon. Il est gardé.",
   "Tick at least one chapter.":"Cochez au moins un chapitre.", "Add a voice first: this model reads with a voice you give it.":"Ajoutez d'abord une voix : ce modèle lit avec une voix que vous lui donnez.",
   "Also send it to my iPhone (iCloud Drive)":"L'envoyer aussi sur mon iPhone (iCloud Drive)", "What does this do?":"À quoi ça sert ?",
   "When the book is finished, its audiobook file (.m4b) is copied to iCloud Drive, in a folder named Audiobooks. From there it appears on your iPhone and your other Apple devices: open the Files app, then iCloud Drive, then Audiobooks. The original stays on this Mac.":
@@ -4479,6 +4795,12 @@ const RULES = [
   [/^Creating the sample of (.+)$/, (m, v) => `Création de l'échantillon de ${french(v)}`],
   [/^Create and play the sample of (.+)$/, (m, v) => `Créer et écouter l'échantillon de ${french(v)}`],
   [/^Play (.+)$/, (m, v) => `Écouter ${french(v)}`, "label"], [/^Stop (.+)$/, (m, v) => `Arrêter ${french(v)}`, "label"],
+  [/^Hear (.+)$/, (m, v) => `Écouter ${v}`, "label"], [/^How to say (.+)$/, (m, v) => `Comment dire ${v}`, "label"],
+  [/^Read all (\d+) again$/, (m, n) => `Relire les ${n}`],
+  [/^(\d+) names? corrected$/, (m, n) => n === "1" ? "1 nom corrigé" : `${n} noms corrigés`],
+  [/^(\d+) finished chapters say a corrected name the old way\. They are kept\.$/, (m, n) => `${n} chapitres terminés disent encore un nom à l'ancienne façon. Ils sont gardés.`],
+  [/^(\d+) chapters? will be read again with the new pronunciation\. The old version goes to the Trash once the new one is ready\.$/,
+    (m, n) => `${n === "1" ? "Un chapitre sera relu" : `${n} chapitres seront relus`} avec la nouvelle prononciation. L'ancienne version va à la corbeille une fois la nouvelle prête.`],
   [/^Deleted: (.+)$/, (m, v) => `Supprimé : ${v}`],
   [/^Voice saved: (.+)\. Press play to hear it read\.$/, (m, v) => `Voix enregistrée : ${v}. Appuyez sur lecture pour l'entendre lire.`],
   [/^The sample of (.+) is ready: press play\.$/, (m, v) => `L'échantillon de ${v} est prêt : appuyez sur lecture.`],
@@ -4497,7 +4819,7 @@ function french(s, label) {                          // label: the text is a but
   if (out === null) for (const [re, fn, only] of RULES) { if (only && !label) continue; const m = core.match(re); if (m) { out = fn(...m); break; } }
   return out === null || out === core ? s : s.replace(core, () => out);
 }
-const KEEP = "#log, #title, #chapters .t, .q .t, #ltitle, #lchap option, #tabs, #cscript, script, style";      // the book's own words stay as they are
+const KEEP = "#log, #title, #chapters .t, .q .t, #ltitle, #lchap option, #tabs, #cscript, .nn, #nofferlist, script, style";      // the book's own words stay as they are
 const ATTRS = ["title", "aria-label", "placeholder"];
 const labels = node => ATTRS.forEach(a => { const v = node.getAttribute(a); if (v) { const t = french(v, true); if (t !== v) node.setAttribute(a, t); } });
 function translate(node) {
@@ -4648,7 +4970,7 @@ function countSelected() {
   const b = document.createElement("b"); b.textContent = `${boxes.length} chapter${boxes.length === 1 ? "" : "s"}, ${dur(hours)} of audio.`;
   $("summary").append(b, boxes.length ? (speed ? ` About ${dur(hours / speed)} to create on this Mac with this model.` : " Its speed on this Mac is not known yet: run a comparison to measure it.") : " Tick at least one chapter.");
   if (boxes.length && speed && hours / speed > NIGHT_HOURS) nightTooShort(hours);
-  $("add").disabled = !boxes.length;
+  $("add").disabled = !boxes.length; paintOld();
   return boxes.map(b => +b.value);
 }
 function nightTooShort(hours) {                       // offer a faster model; never switch by itself: the chosen one reads better
@@ -4668,20 +4990,90 @@ function markDone() {
   if (!book || rows.length !== book.chapters.length) return;        // the rows of the book shown are not drawn yet
   let other = false, changed = false;
   rows.forEach((row, k) => { const c = book.chapters[k], was = row.dataset.state;
-    const state = c.done ? (sameReading(c.made) ? "done" : "other") : c.skip ? "skip" : "";
+    const state = c.done ? (!sameReading(c.made) ? "other" : book.old && book.old.has(c.n) ? "old" : "done") : c.skip ? "skip" : "";
     other = other || state === "other";
     if (state === was) return;
     row.dataset.state = state; changed = true;
-    row.classList.toggle("done", state === "done"); row.classList.toggle("skip", state === "skip");
+    row.classList.toggle("done", state === "done" || state === "old"); row.classList.toggle("skip", state === "skip");
     const box = row.querySelector("input");                         // only a change ticks or unticks: a choice made by hand stays
-    if (state === "done") box.checked = false; else if (state === "other" && was === "done" && !c.skip) box.checked = true;
+    if (state === "done" || state === "old" && was === "other") box.checked = false; else if (state === "other" && (was === "done" || was === "old") && !c.skip) box.checked = true;
     let tag = row.querySelector(".tagk");
     if (!state) { if (tag) tag.remove(); return; }
     tag = tag || row.querySelector(".t").appendChild(Object.assign(document.createElement("span"), { className:"tagk" }));
-    tag.textContent = { done:"done", other:"other voice", skip:"front matter" }[state]; });
+    tag.textContent = { done:"done", old:"old pronunciation", other:"other voice", skip:"front matter" }[state]; });
   $("again").classList.toggle("hide", !other);
   if (changed) countSelected();
 }
+// ---- Names: how to say them. Kept with the book on the server at each change; the book's own text is never changed.
+const nplayer = new Audio();
+let names = null, namePlaying = "", nameWanted = "", nameWaiting = "";      // the name playing; the audio awaited, and its name
+const oldRows = () => [...$("chapters").children].filter(r => r.dataset.state === "old");
+function paintOld() {                                 // chapters read before a name was corrected: kept, unless asked for
+  const rows = oldRows(), n = rows.length, ticked = rows.filter(r => r.querySelector("input").checked).length, again = n > 0 && ticked === n;
+  $("oldsay").classList.toggle("hide", !n); if (!n) return;
+  const text = ticked ? `${ticked} chapter${ticked > 1 ? "s" : ""} will be read again with the new pronunciation. The old version goes to the Trash once the new one is ready.`
+    : n > 1 ? `${n} finished chapters say a corrected name the old way. They are kept.` : "1 finished chapter says a corrected name the old way. It is kept.";
+  const button = again ? (n > 1 ? "Keep them as they are" : "Keep it as it is") : ticked ? `Read all ${n} again` : n > 1 ? "Read them again" : "Read it again";
+  if ($("oldsay").dataset.en === text + button) return;     // drawn again only when it changes
+  $("oldsay").dataset.en = text + button; $("oldsaytext").textContent = text; $("oldsaybtn").textContent = button;
+}
+$("oldsaybtn").onclick = () => { const rows = oldRows(), on = !rows.every(r => r.querySelector("input").checked);
+  rows.forEach(r => { r.querySelector("input").checked = on; }); countSelected(); };
+function loadNames() {
+  const id = current; names = null; nameWanted = nameWaiting = ""; nplayer.pause(); $("names").open = false; $("nname").value = $("nsay").value = ""; drawNames();
+  api("/names?id=" + encodeURIComponent(id)).then(r => { if (id !== current) return; gotNames(r); drawNames(); }).catch(() => {});
+}
+function gotNames(r) { names = r; if (book) { book.old = new Set(r.old); markDone(); } paintNames(); }
+function drawNames() {                                // one row per name: the ones added by hand first, then the most frequent
+  $("nlist").innerHTML = "";
+  if (names) { const known = new Set(names.names.map(n => n[0]));
+    [...Object.keys(names.words).filter(n => !known.has(n)).map(n => [n, 0]), ...names.names].forEach(([name, count]) => {
+      const row = document.createElement("div"); row.className = "nm"; row.dataset.name = name;
+      row.innerHTML = '<button type="button" class="play"></button><span class="nn"></span><span class="nc"></span><input type="text" maxlength="100" placeholder="said as written" autocomplete="off" spellcheck="false">';
+      row.querySelector(".nn").textContent = row.querySelector(".nn").title = name; row.querySelector(".nc").textContent = count ? `× ${count}` : "";
+      const box = row.querySelector("input"); box.value = names.words[name] || ""; box.setAttribute("aria-label", `How to say ${name}`);
+      box.onchange = () => saveNames({ [name]:box.value });
+      box.onkeydown = e => { if (e.key === "Enter") { e.preventDefault(); box.blur(); hearName(name, box.value); } };
+      row.querySelector(".play").onclick = () => hearName(name, box.value);
+      $("nlist").append(row); }); }
+  paintNames();
+}
+function paintNames() {                               // classes and labels only: what is being typed stays
+  const count = names ? Object.keys(names.words).length : 0, offer = names ? Object.entries(names.offer) : [];
+  $("ncount").textContent = count ? `${count} name${count > 1 ? "s" : ""} corrected` : offer.length ? "Names corrected in another book can be reused." : "Correct how names are said.";
+  $("noffer").classList.toggle("hide", !offer.length);
+  $("nofferlist").textContent = offer.map(([n, s]) => `${n} → ${s}`).join(", ") + (offer.length ? ` (${names.offer_from.join(", ")})` : "");
+  $("nnote").textContent = !names ? "Looking for the names..." : working && !nameWaiting ? "Names can be heard when nothing else is being read."
+    : !names.names.length ? "No name comes back often in this book. You can add one below." : "Press play to hear a name in a sentence of the book, with the chosen voice.";
+  [...$("nlist").children].forEach(row => { const name = row.dataset.name, busy = nameWaiting === name, on = namePlaying === name && !nplayer.paused;
+    row.className = "nm" + (names.words[name] ? " on" : "") + (busy ? " busy" : "") + (on ? " playing" : "");
+    const b = row.querySelector(".play"), state = busy ? "wait" : on ? "pause" : "play";
+    if (b.dataset.state !== state) { b.dataset.state = state; b.innerHTML = ICON[state]; b.setAttribute("aria-label", (on ? "Stop " : "Hear ") + name); }
+    b.disabled = working; });
+}
+function saveNames(words) {
+  const id = current;
+  return post("/words", { id, words }).then(r => { if (id === current) gotNames(r); }).catch(fail);
+}
+function hearName(name, say) {
+  if (namePlaying === name && !nplayer.paused) { nplayer.pause(); return; }
+  if (cloning() && !$("voice").value) return fail("Add a voice first: this model reads with a voice you give it.");
+  $("err").textContent = "";
+  post("/name", { id:current, name, say, lang:$("lang").value, model:$("model").value, voice:$("voice").value })
+    .then(r => { nameWanted = r.heard; nameWaiting = name; poll(); }).catch(fail);
+}
+function showNames(s) {
+  if (nameWanted && (s.heard || []).includes(nameWanted)) {
+    namePlaying = nameWaiting; nplayer.src = "/name?s=" + nameWanted; nameWanted = nameWaiting = "";
+    nplayer.play().catch(() => toast("This name is ready: press play."));
+  } else if (!s.running) nameWanted = nameWaiting = "";
+  if (book) paintNames();
+}
+["play", "pause", "ended"].forEach(n => nplayer.addEventListener(n, () => { if (book) paintNames(); }));
+$("nreuse").onclick = () => saveNames(names.offer).then(drawNames);
+$("nsave").onclick = () => { const name = $("nname").value.trim(), say = $("nsay").value.trim(); if (!name || !say) return $(name ? "nsay" : "nname").focus();
+  saveNames({ [name]:say }).then(() => { $("nname").value = $("nsay").value = ""; drawNames(); $("nlist").scrollTop = 0; }); };
+$("nsay").onkeydown = e => { if (e.key === "Enter") { e.preventDefault(); $("nsave").click(); } };
 function showBook(b) {
   book = b; $("err").textContent = "";
   $("title").textContent = b.title; $("meta").textContent = [b.author, b.out].filter(Boolean).join(", saved in ");
@@ -4705,7 +5097,7 @@ function showBook(b) {
   $("icloud").classList.toggle("hide", !b.catalog.icloud);          // offered only where iCloud Drive is on; the last choice is kept
   let last = null; try { last = localStorage.getItem("book2audio.iphone"); } catch (e) {}
   $("iphone").checked = last !== "no";
-  markDone(); layout(); countSelected(); $("book").scrollIntoView({ behavior:"smooth", block:"start" });
+  markDone(); layout(); countSelected(); loadNames(); $("book").scrollIntoView({ behavior:"smooth", block:"start" });
 }
 // ---- Several books at once: one tab each. Each one is set up, then queued with its own click.
 let drafts = [], current = "", draftKey = 0;           // {key, name, id, b: what the server read, state: the choices made}
@@ -4743,7 +5135,7 @@ function nextDraft(gone) {                             // the tab after the one 
   const k = drafts.findIndex(x => x.id === gone); if (k >= 0) drafts.splice(k, 1);
   const next = drafts.filter(x => x.b)[Math.max(0, Math.min(k, drafts.filter(x => x.b).length - 1))];
   if (next) { book = null; return openDraft(next); }
-  current = ""; vplayer.pause(); book = null; $("book").classList.add("hide"); renderTabs(); layout();
+  current = ""; vplayer.pause(); nplayer.pause(); book = null; $("book").classList.add("hide"); renderTabs(); layout();
   return Promise.resolve();
 }
 function closeBook() { const id = current; if (id) post("/discard", { id }).catch(() => {}); nextDraft(id); }
@@ -4912,7 +5304,7 @@ function poll() {
     // the summary is drawn again only when a speed changed: drawn every second, its button would lose a click and the focus
     const ns = s.speeds || {}; if (JSON.stringify(ns) !== JSON.stringify(speeds)) { speeds = ns; if (book) countSelected(); }
     if (s.machine && s.machine.memory_gb) $("mac").textContent = `on ${s.machine.chip}, ${s.machine.memory_gb} GB`;
-    showQueue(s); showNow(s); showCompare(s); showVoices(s);
+    showQueue(s); showNow(s); showCompare(s); showVoices(s); showNames(s);
     $("preview").disabled = $("compare").disabled = s.running;
     if (s.preview && s.preview_at !== lastPreview && s.sample_id === current) { lastPreview = s.preview_at; $("player").src = "/audio?f=" + encodeURIComponent(s.preview) + "&t=" + s.preview_at; $("player").classList.remove("hide"); $("player").play().catch(() => {}); }
     if (book && s.book_done) { s.book_done.forEach(n => { const c = book.chapters[n - 1]; if (c) { c.done = true; c.made = (s.book_made || {})[n] || c.made; } }); markDone(); }
@@ -4977,9 +5369,10 @@ lplayer.addEventListener("error", () => { if (!listenId) return; closeListen(); 
 $("lchap").onchange = () => { if (listenM4b) { lplayer.currentTime = +$("lchap").value; lplayer.play().catch(() => {}); } else { listenSeek = 0; listenTo($("lchap").value); } };
 $("lclose").onclick = e => { e.preventDefault(); closeListen(); };
 // one sound at a time: the book, a voice sample, the preview or a comparison
-lplayer.addEventListener("play", () => { vplayer.pause(); document.querySelectorAll("audio").forEach(a => { if (a !== lplayer) a.pause(); }); });
-document.addEventListener("play", e => { if (e.target !== lplayer) lplayer.pause(); }, true);
-vplayer.addEventListener("play", () => lplayer.pause());
+lplayer.addEventListener("play", () => { vplayer.pause(); nplayer.pause(); document.querySelectorAll("audio").forEach(a => { if (a !== lplayer) a.pause(); }); });
+document.addEventListener("play", e => { nplayer.pause(); if (e.target !== lplayer) lplayer.pause(); }, true);
+vplayer.addEventListener("play", () => { lplayer.pause(); nplayer.pause(); });
+nplayer.addEventListener("play", () => { vplayer.pause(); document.querySelectorAll("audio").forEach(a => a.pause()); });
 addEventListener("pagehide", () => { const ids = drafts.map(d => d.id).filter(Boolean);    // a reload starts with no tab: free them
   if (ids.length) navigator.sendBeacon("/discard", new Blob([JSON.stringify({ ids })], { type:"application/json" })); });
 $("vall").onclick = () => makeSamples(voiceList().filter(v => !samples.has(v.stem)).map(v => v.id));
@@ -5215,6 +5608,8 @@ def serve_ui(args, port: int = 8765, open_browser: bool = True) -> int:
     session: dict = {"book": None, "out": None, "epub": None, "id": "", "restart": "", "ui_lang": ""}    # the book shown in the page
     drafts: dict[str, dict] = {}                     # every book dropped and not yet queued: one tab each in the page
     uploads = Path(tempfile.mkdtemp(prefix="book2audio-"))
+    heard = uploads / "names"                        # names already heard in this session: played again at once
+    words_lock = threading.Lock()
     boot = str(int(time.time() * 1000))              # lets the page tell a fresh start from the old one
     restarted = os.environ.pop("BOOK2AUDIO_RESTARTED", "")
     lock = threading.Lock()
@@ -5310,9 +5705,30 @@ def serve_ui(args, port: int = 8765, open_browser: bool = True) -> int:
             found[n] = choice
         return found
 
+    def reread_of(item: dict) -> set[int]:
+        """The finished chapters of a queued book to read again for a name, and not read again yet."""
+        wanted = item.get("reread")
+        wanted = {n for n in wanted if isinstance(n, int)} if isinstance(wanted, list) else set()
+        if state.running and state.book_id == item["id"] and state.kind.startswith("Book"):
+            wanted -= {seg["n"] for seg in state.segments if seg["p"] == 100}
+        return wanted
+
+    def old_chapters(draft: dict, job: dict) -> list[int]:
+        opts = options(job)
+        return read_the_old_way(draft["book"], draft["out"], language_for(draft["book"], opts), opts, load_words(draft["out"]))
+
+    def names_of(draft: dict) -> dict:
+        """For the page: the names of a book, how they are said, what other volumes offer, the chapters read before."""
+        book, words = draft["book"], load_words(draft["out"])
+        if "names" not in draft:
+            draft["names"] = find_names([p for c in book.chapters for p in c.paragraphs])[:MAX_NAMES]
+        offered, titles = words_of_other_volumes(book, draft["out"], words)
+        return {"names": draft["names"], "words": words, "offer": offered, "offer_from": titles, "old": old_chapters(draft, {})}
+
     def options(job: dict):
         return argparse.Namespace(**{**vars(args), "model": job.get("model") or args.model, "lang": job.get("lang") or args.lang,
-                                     "voice": job.get("voice") or args.voice, "iphone": bool(job.get("iphone"))})
+                                     "voice": job.get("voice") or args.voice, "iphone": bool(job.get("iphone")),
+                                     "reread": job.get("reread")})
 
     def sizes_of(book: Book, chapters: list[int]) -> list[int] | None:
         """The length of each queued chapter, kept with the book: the time of the whole queue needs it before it is opened."""
@@ -5469,7 +5885,8 @@ def serve_ui(args, port: int = 8765, open_browser: bool = True) -> int:
                     session["ui_lang"] = lang        # the page's language, for the notifications
                 with lock:
                     # chapters on disk, per book: counted once, for the list and for the time of the whole queue
-                    on_disk = {q["id"]: files_done(Path(q["out"]), q["chapters"], key=q.get("key")) for q in items}
+                    on_disk = {q["id"]: [n for n in files_done(Path(q["out"]), q["chapters"], key=q.get("key")) if n not in reread_of(q)]
+                               for q in items}
                     view = [{"id": q["id"], "title": q["title"], "status": q["status"], "note": q.get("note", ""),
                              "detail": q.get("detail", ""),
                              "cover": Path(q["out"]).exists() and any(Path(q["out"]).glob("cover.*")),
@@ -5487,6 +5904,7 @@ def serve_ui(args, port: int = 8765, open_browser: bool = True) -> int:
                             "speeds": load_speeds(batch=getattr(args, "batch", None)), "machine": {"chip": machine_info()["chip"], "memory_gb": machine_info()["memory_gb"]},
                             "samples": sorted(set(voice_samples()) | set(_published)), "sampling": state.sampling if state.running else "",
                             "sample_errors": state.sample_errors, "my_voices": my_voices(),
+                            "heard": sorted(p.stem for p in heard.glob("[0-9a-f]*.*")),
                             "boot": boot, "kind": book_kind(), "title": state.title, "book_id": state.book_id if state.kind.startswith("Book") else "",
                             "book_done": (done := files_done(session["out"], list(range(1, len(book.chapters) + 1)), book) if book else []),
                             "book_made": {str(n): m for n, m in made_by(session["out"], book, done).items()} if book else {}})
@@ -5526,6 +5944,17 @@ def serve_ui(args, port: int = 8765, open_browser: bool = True) -> int:
                     return self.reply({"error": "No audio yet for this book."}, 404)
                 self.reply({"title": item["title"], "file": "",
                             "chapters": [{"title": Path(f).stem.split(" - ", 1)[1], "file": f} for f in files]})
+            elif url.path == "/names":
+                draft = drafts.get(parse_qs(url.query).get("id", [""])[0])
+                if not draft:
+                    return self.reply({"error": "This book is no longer open. Drop it again."}, 404)
+                self.reply(names_of(draft))
+            elif url.path == "/name":                 # a name said by the chosen voice
+                stem = parse_qs(url.query).get("s", [""])[0]
+                path = next(heard.glob(f"{stem}.*"), None) if re.fullmatch(r"[0-9a-f]{16}", stem) else None
+                if not path:
+                    return self.reply({"error": "not found"}, 404)
+                self.send_audio(path)
             elif url.path == "/voice":                # a voice sample made earlier on this Mac
                 stem = parse_qs(url.query).get("s", [""])[0]
                 path = voice_samples().get(stem) or fetch_published(stem)
@@ -5638,6 +6067,43 @@ def serve_ui(args, port: int = 8765, open_browser: bool = True) -> int:
                     state.load_t0 = 0.0
                     jobs.put({"kind": "preview", **json.loads(body)})
                     self.reply({"ok": True})
+                elif self.path == "/words":                # names corrected: kept with the book at once
+                    job = json.loads(body)
+                    draft = drafts.get(job.get("id"))
+                    if not draft:
+                        return self.reply({"error": "This book is no longer open. Drop it again."}, 404)
+                    changed = job.get("words") if isinstance(job.get("words"), dict) else {}
+                    with words_lock:
+                        words = load_words(draft["out"])
+                        for name, said in changed.items():
+                            words.pop(_clean(unicodedata.normalize("NFC", name)), None)     # nothing written: said as printed
+                            words[name] = said
+                        save_words(draft["out"], draft["book"], words)
+                    self.reply(names_of(draft))
+                elif self.path == "/name":                 # hear a name as it would be said, saved or not
+                    job = json.loads(body)
+                    draft = drafts.get(job.get("id"))
+                    if not draft:
+                        return self.reply({"error": "This book is no longer open. Drop it again."}, 404)
+                    book, opts, name = draft["book"], options(job), _clean(str(job.get("name") or ""))
+                    language, words = language_for(book, opts), load_words(draft["out"])
+                    if not re.search(r"\w", name):
+                        return self.reply({"error": "Write a name first."}, 400)
+                    words.pop(name, None)
+                    words = clean_words({**words, name: str(job.get("say") or "")})
+                    sentence = name_sentence(book, name)
+                    stem = hashlib.sha256(json.dumps([reading_key(opts, language), language, say_names(sentence, words)],
+                                                     sort_keys=True).encode()).hexdigest()[:16]
+                    if any(heard.glob(f"{stem}.*")):
+                        return self.reply({"ok": True, "heard": stem})
+                    if state.running:
+                        return self.reply({"error": "Names can be heard when nothing else is being read."}, 409)
+                    state.running, state.stop, state.error, state.lines, state.current = True, False, "", [], "A name"
+                    state.kind, state.title = "Saying a name", name
+                    state.percent, state.left, state.segments, state.now = 0, "", [], 0
+                    state.load_t0 = 0.0
+                    jobs.put({"kind": "name", "name": name, "sentence": sentence, "words": words, "language": language, "opts": opts, "stem": stem})
+                    self.reply({"ok": True, "heard": stem})
                 elif self.path == "/select":               # another tab: that book is the one the page works on
                     draft = drafts.get(json.loads(body).get("id"))
                     if not draft:
@@ -5667,6 +6133,8 @@ def serve_ui(args, port: int = 8765, open_browser: bool = True) -> int:
                     claim_folder(out, book)
                     opts = options(job)
                     key = reading_key(opts, language_for(book, opts))    # its row counts only the chapters this voice made
+                    # ticked although they are done: read again, for the names they say the old way
+                    reread = [n for n in old_chapters({"book": book, "out": out}, job) if n in chapters]
                     source = out / (".source" + epub.suffix.lower())   # kept so the queue survives a restart
                     shutil.copy2(epub, source)
                     if book.cover:
@@ -5678,7 +6146,7 @@ def serve_ui(args, port: int = 8765, open_browser: bool = True) -> int:
                         items.append({"id": str(int(time.time() * 1000)), "title": book.title, "epub": str(source), "out": str(out),
                                       "chapters": chapters, "sizes": sizes_of(book, chapters),   # for the time of the whole queue
                                       "model": job.get("model"), "voice": job.get("voice"), "lang": job.get("lang"),
-                                      "key": key, "iphone": bool(job.get("iphone")), "status": "waiting", "note": ""})
+                                      **({"reread": reread} if reread else {}), "key": key, "iphone": bool(job.get("iphone")), "status": "waiting", "note": ""})
                         save_queue()
                     if drafts.pop(job.get("id"), None):    # its copy is in the book's folder now
                         shutil.rmtree(epub.parent, ignore_errors=True)
@@ -5800,8 +6268,11 @@ def serve_ui(args, port: int = 8765, open_browser: bool = True) -> int:
                 import traceback
                 traceback.print_exc()                # to ~/Library/Logs/book2audio.log when started from the app
             finally:
+                left = sorted(reread_of(item))
                 with lock:
                     item["status"], item["note"], item["detail"] = status, note, detail
+                    if "reread" in item:
+                        item["reread"] = left
                     try:
                         save_queue()
                     except OSError as e:             # a full disk: what went wrong with the book matters more
@@ -5866,6 +6337,8 @@ def serve_ui(args, port: int = 8765, open_browser: bool = True) -> int:
                 run_compare(sample_of(book, first), language_for(book, opts), opts, session["out"])
             elif job["kind"] == "voices":
                 run_voice_samples(job["model"], job["lang"], job["voices"], args)
+            elif job["kind"] == "name":
+                run_name(job["name"], job["sentence"], job["words"], job["language"], job["opts"], heard / f"{job['stem']}.{pick_format('m4a')}")
             elif job["kind"] == "preview":
                 book, opts = session["book"], options(job)
                 first = min(n for n in job.get("chapters", [1]) if 1 <= n <= len(book.chapters))
