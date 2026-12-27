@@ -20,6 +20,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import book2audio as b  # noqa: E402
 
 NODE = shutil.which("node")
+REAL_HOME = Path.home()                              # read before any test puts another one in its place
 # On a developer's machine a missing tool skips these tests; in CI it fails them, so they never stop running unseen.
 IN_CI = bool(os.environ.get("CI"))
 if IN_CI and not NODE:
@@ -395,7 +396,7 @@ def server(tmp_path_factory):
     home = tmp_path_factory.mktemp("uihome")
     patch = pytest.MonkeyPatch()
     if "PLAYWRIGHT_BROWSERS_PATH" not in os.environ:     # Playwright finds its browser under the real home, not the test's
-        cache = Path.home() / ("Library/Caches" if sys.platform == "darwin" else ".cache") / "ms-playwright"
+        cache = REAL_HOME / ("Library/Caches" if sys.platform == "darwin" else ".cache") / "ms-playwright"
         patch.setenv("PLAYWRIGHT_BROWSERS_PATH", str(cache))
     patch.setenv("HOME", str(home))
     patch.setattr(b, "QUEUE_FILE", home / "Audiobooks" / ".queue.json")
