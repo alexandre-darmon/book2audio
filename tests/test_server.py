@@ -445,12 +445,102 @@ def test_a_missing_ffmpeg_fails_the_book_plainly(app, monkeypatch):
     clear_queue(url)
 
 
-def test_start_with_an_empty_queue_finishes_at_once(app):
+def test_start_with_an_empty_queue_finishes_at_once(app, monkeypatch):
     url = app["url"]
     clear_queue(url)
+    sent = []
+    monkeypatch.setattr(b, "notify", sent.append)
     assert call(url, "/queue/start")[0] == 200
     s = wait_until(lambda: (lambda s: s if not s["running"] else None)(call(url, "/status")[1]))
     assert not s["error"] and "The queue is finished." in s["lines"]
+    assert sent == []                            # nothing read: nothing to tell
+
+
+def test_a_stopped_queue_sends_no_notification(app, monkeypatch):
+    url = app["url"]
+    clear_queue(url)
+    sent = []
+    monkeypatch.setattr(b, "notify", sent.append)
+    call(url, "/queue/add", {"id": open_book(app, "epub")["id"], "chapters": [1]})
+    assert call(url, "/queue/start")[0] == 200
+    wait_until(lambda: call(url, "/status")[1]["queue"][0]["status"] == "running")
+    idle(url)
+    assert sent == []                            # paused, not finished
+
+
+@pytest.mark.parametrize("kind, lang, done, failed, expected", [
+    ("queue", "en", 3, 0, "The queue is finished: 3 books ready."),
+    ("queue", "en", 1, 0, "The queue is finished: 1 book ready."),
+    ("queue", "en", 0, 2, "The queue is finished: no book ready, 2 could not be finished."),
+    ("queue", "en", 2, 1, "The queue is finished: 2 books ready, 1 could not be finished."),
+    ("queue", "fr", 3, 0, "La file d'attente est terminée : 3 livres prêts."),
+    ("queue", "fr", 1, 0, "La file d'attente est terminée : 1 livre prêt."),
+    ("queue", "fr", 0, 1, "La file d'attente est terminée : aucun livre prêt, 1 n'a pas pu être terminé."),
+    ("queue", "fr", 2, 2, "La file d'attente est terminée : 2 livres prêts, 2 n'ont pas pu être terminés."),
+    ("queue", "de", 2, 0, "The queue is finished: 2 books ready."),
+    ("done", "en", 0, 0, "Le Quai is ready to listen to."),
+    ("error", "en", 0, 0, "Le Quai could not be finished."),
+    ("done", "fr", 0, 0, "Le livre audio « Le Quai » est prêt."),
+    ("error", "fr", 0, 0, "Le livre « Le Quai » n'a pas pu être terminé."),
+    ("done", "de", 0, 0, "Le Quai is ready to listen to."),
+])
+def test_notice_text_plurals(kind, lang, done, failed, expected):
+    assert b.notice_text(kind, lang, title="Le Quai", done=done, failed=failed) == expected
+
+
+def test_system_language(monkeypatch):
+    class Done:
+        stdout = '(\n    "fr-FR",\n    "en-FR"\n)\n'
+    monkeypatch.setattr(b.sys, "platform", "darwin")
+    monkeypatch.setattr(b.subprocess, "run", lambda *a, **k: Done())
+    b.system_language.cache_clear()
+    try:
+        assert b.system_language() == "fr"
+
+        def missing(*a, **k):
+            raise FileNotFoundError("defaults")
+        monkeypatch.setattr(b.subprocess, "run", missing)
+        b.system_language.cache_clear()
+        assert b.system_language() == "en"
+        monkeypatch.setattr(b.sys, "platform", "linux")
+        monkeypatch.setenv("LANG", "fr_FR.UTF-8")
+        b.system_language.cache_clear()
+        assert b.system_language() == "fr"
+    finally:
+        b.system_language.cache_clear()           # the next test reads the real one again
+
+
+def test_one_notification_at_the_end_of_the_queue_in_the_page_language(tmp_path, monkeypatch):
+    monkeypatch.setattr(b, "REPORT", b.REPORT)
+    sent = []
+    monkeypatch.setattr(b, "notify", sent.append)
+    monkeypatch.setattr(b, "system_language", lambda: "en")      # the page's language wins over the Mac's
+    monkeypatch.setattr(b, "resume_at_login", lambda on: None)
+    monkeypatch.setattr(b, "load_published", lambda: None)
+    monkeypatch.setattr(b, "run_book", lambda book, selection, language, args, out_dir: [])
+    queue = [{"id": "0", "title": "Ancien", "epub": str(tmp_path / "ancien.epub"), "out": str(tmp_path / "ancien"),
+              "chapters": [1], "status": "done", "note": ""}]          # read in an earlier run: not counted
+    for i, title in enumerate(("Un", "Deux", "Trois"), 1):
+        source = tmp_path / f"{title}.epub"
+        if title != "Trois":                                         # Trois is missing: it ends in error
+            source.write_bytes(epub_bytes(title=title))
+        queue.append({"id": str(i), "title": title, "epub": str(source), "out": str(tmp_path / title),
+                      "chapters": [1], "status": "waiting", "note": ""})
+    queue_file = tmp_path / ".queue.json"
+    queue_file.write_text(json.dumps(queue))
+    monkeypatch.setattr(b, "QUEUE_FILE", queue_file)
+    url, thread = start_server(free_port())
+    try:
+        assert get(url, "/status?lang=fr")[0] == 200            # the page, open in French
+        assert call(url, "/queue/start")[0] == 200
+        wait_until(lambda: len(sent) == 3)
+        s = wait_until(lambda: (lambda s: s if not s["running"] else None)(call(url, "/status")[1]))
+        assert sent == ["Le livre audio « Un » est prêt.", "Le livre audio « Deux » est prêt.",
+                        "La file d'attente est terminée : 2 livres prêts, 1 n'a pas pu être terminé."]
+        assert "The queue is finished." in s["lines"]
+    finally:
+        call(url, "/quit")
+        thread.join(10)
 
 
 def test_queue_order_validation(app):
@@ -775,7 +865,9 @@ def test_an_interrupted_reading_carries_on_by_itself(tmp_path, monkeypatch, at_l
     # after a crash the app is opened again by hand: the page opens and the reading carries on;
     # at login it is started by the system: the reading carries on, and no page pops up
     monkeypatch.setattr(b, "REPORT", b.REPORT)
-    monkeypatch.setattr(b, "notify", lambda message: None)
+    sent = []
+    monkeypatch.setattr(b, "notify", sent.append)
+    monkeypatch.setattr(b, "system_language", lambda: "fr")      # no page asked: the Mac's language
     monkeypatch.setattr(b, "resume_at_login", lambda on: None)
     monkeypatch.setattr(b, "load_published", lambda: None)
     if at_login:
@@ -805,6 +897,8 @@ def test_an_interrupted_reading_carries_on_by_itself(tmp_path, monkeypatch, at_l
         assert read == ["Le Quai"]
         assert q[0]["note"] == "1 passage the voice could not read was left out."
         assert opened == ([] if at_login else [f"{url}/"])
+        wait_until(lambda: sent)
+        assert sent == ["Le livre audio « Le Quai » est prêt."]    # a single book: its own message, no summary
     finally:
         call(url, "/quit")
         thread.join(10)

@@ -26,6 +26,7 @@ from __future__ import annotations
 import argparse
 import ctypes
 import errno
+import functools
 import hashlib
 import json
 import math
@@ -4381,7 +4382,7 @@ function showCompare(s) {
 }
 function poll() {
   clearTimeout(timer);
-  api("/status").then(s => {
+  api(`/status?lang=${FR ? "fr" : "en"}`).then(s => {
     if ((restarting || offline) && s.boot !== boot) { location.reload(); return; }     // it is back: start from a clean page
     if (restarting) { timer = setTimeout(poll, 700); return; }             // the old one is still closing
     boot = s.boot; speeds = s.speeds || {}; if (book) countSelected();
@@ -4502,6 +4503,41 @@ def notify(message: str) -> None:
         pass
 
 
+# The notifications speak the language of the page, or of the Mac when no page has been opened
+NOTICES = {
+    "en": {"done": "{title} is ready to listen to.", "error": "{title} could not be finished."},
+    "fr": {"done": "Le livre audio « {title} » est prêt.", "error": "Le livre « {title} » n'a pas pu être terminé."}}
+
+
+def notice_text(kind: str, lang: str, title: str = "", done: int = 0, failed: int = 0) -> str:
+    """A notification: one book done or failed ("done", "error"), or the end of the queue ("queue")."""
+    fr = lang == "fr"
+    if kind != "queue":
+        return NOTICES["fr" if fr else "en"][kind].format(title=title)
+    if fr:
+        ready = "aucun livre prêt" if not done else "1 livre prêt" if done == 1 else f"{done} livres prêts"
+        lost = "" if not failed else ", 1 n'a pas pu être terminé" if failed == 1 else f", {failed} n'ont pas pu être terminés"
+        return f"La file d'attente est terminée : {ready}{lost}."
+    ready = "no book ready" if not done else "1 book ready" if done == 1 else f"{done} books ready"
+    lost = f", {failed} could not be finished" if failed else ""
+    return f"The queue is finished: {ready}{lost}."
+
+
+@functools.lru_cache(maxsize=None)
+def system_language() -> str:
+    """"fr" or "en": the Mac's first preferred language. Read once: a change is seen at the next launch."""
+    try:
+        if sys.platform == "darwin":
+            out = subprocess.run(["defaults", "read", "-g", "AppleLanguages"], capture_output=True, text=True, timeout=3).stdout
+            found = re.search(r"[a-z]{2}", out)
+            code = found.group(0) if found else ""
+        else:
+            code = os.environ.get("LANG", "")[:2]
+    except Exception:                                # no defaults command, a timeout: English
+        code = ""
+    return "fr" if code == "fr" else "en"
+
+
 class WebReport(Report):
     def __init__(self):
         self.lines: list[str] = []
@@ -4591,7 +4627,7 @@ def serve_ui(args, port: int = 8765, open_browser: bool = True) -> int:
     global REPORT
     state = REPORT = WebReport()
     jobs: queue.Queue = queue.Queue()
-    session: dict = {"book": None, "out": None, "epub": None, "id": "", "restart": ""}    # the book shown in the page
+    session: dict = {"book": None, "out": None, "epub": None, "id": "", "restart": "", "ui_lang": ""}    # the book shown in the page
     drafts: dict[str, dict] = {}                     # every book dropped and not yet queued: one tab each in the page
     uploads = Path(tempfile.mkdtemp(prefix="book2audio-"))
     boot = str(int(time.time() * 1000))              # lets the page tell a fresh start from the old one
@@ -4719,6 +4755,8 @@ def serve_ui(args, port: int = 8765, open_browser: bool = True) -> int:
                 self.wfile.write(body)
             elif url.path == "/status":
                 book = session["book"]
+                if (lang := parse_qs(url.query).get("lang", [""])[0]) in ("fr", "en"):
+                    session["ui_lang"] = lang        # the page's language, for the notifications
                 with lock:
                     view = [{"id": q["id"], "title": q["title"], "status": q["status"], "note": q.get("note", ""),
                              "detail": q.get("detail", ""),
@@ -4976,11 +5014,16 @@ def serve_ui(args, port: int = 8765, open_browser: bool = True) -> int:
             ids = [q["id"] for q in items]
         return f"Book {ids.index(state.book_id) + 1} of {len(ids)}" if state.book_id in ids else state.kind
 
+    def notice_lang() -> str:
+        return session["ui_lang"] or system_language()
+
     def run_queue() -> None:
         """Read the waiting books one after the other, in the order of the list."""
         if state.stop:                               # stopped before it began
             return
         resume_at_login(True)
+        ready = failed = 0                           # only the books read in this run: older done ones are not news
+        last = None
         while not state.stop:
             with lock:
                 item = next((q for q in items if q["status"] == "waiting"), None)
@@ -5020,10 +5063,21 @@ def serve_ui(args, port: int = 8765, open_browser: bool = True) -> int:
                         save_queue()
                     except OSError as e:             # a full disk: what went wrong with the book matters more
                         state.log(f"Could not save the queue: {e}")
-            notify(f"{item['title']} is ready to listen to." if status == "done" else f"{item['title']} could not be finished.")
+            ready += status == "done"
+            failed += status == "error"
+            with lock:
+                more = any(q["status"] == "waiting" for q in items)
+            if more:
+                notify(notice_text(status, notice_lang(), title=item["title"]))
+            else:                                    # folded into the end of the queue: two notifications close together get lost
+                last = (status, item["title"])
         if not state.stop:
             resume_at_login(False)
             state.log("The queue is finished.")
+            if ready + failed == 1 and last:         # a single book keeps its own message
+                notify(notice_text(last[0], notice_lang(), title=last[1]))
+            elif ready + failed > 1:
+                notify(notice_text("queue", notice_lang(), done=ready, failed=failed))
 
     url = f"http://127.0.0.1:{port}/"
     try:

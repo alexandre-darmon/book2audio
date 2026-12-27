@@ -429,6 +429,8 @@ def test_several_books_in_a_browser_in_french(server):
             errors = []
             page.on("pageerror", lambda e: errors.append(str(e)))
             page.on("console", lambda m: errors.append(m.text) if m.type == "error" else None)
+            asked = []                                  # the page tells the server its language, for the notifications
+            page.on("request", lambda r: asked.append(r.url))
             page.goto(url)
             expect = sync_api.expect
             expect(page.locator("#drop strong")).to_have_text("Déposez un livre numérique ici, ou cliquez pour en choisir un")
@@ -507,6 +509,13 @@ def test_several_books_in_a_browser_in_french(server):
             for english in ("Waiting", "Reading now", "Move up", "Move down", "Remove", "Open folder", "Add another ebook", "Start reading"):
                 assert english not in body, english
             assert not errors, errors
+            assert any(u.endswith("/status?lang=fr") for u in asked)
+
+            # in English, the page says so too
+            english = browser.new_context(locale="en-US").new_page()
+            with english.expect_request(lambda r: "/status?" in r.url) as polled:
+                english.goto(url)
+            assert polled.value.url.endswith("/status?lang=en")
         finally:
             browser.close()
 
@@ -646,7 +655,7 @@ def test_a_failed_book_shows_what_to_do_and_keeps_the_detail(server):
         browser = launch_browser(p)
         try:
             page = browser.new_context(locale="fr-FR").new_page()
-            page.route("**/status", with_a_failed_book)
+            page.route("**/status?*", with_a_failed_book)     # the page tells its language: /status?lang=fr
             page.goto(server[0])
             what = page.locator("#qlist .q .note")           # the status of a failed book takes the look of a note
             sync_api.expect(what).to_have_text(re.compile(r"^Échec : Ce Mac a manqué de mémoire"), timeout=10000)
