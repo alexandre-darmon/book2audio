@@ -2,12 +2,12 @@ name: Mac
 
 # The app is made for the Mac, but GitHub's Mac machines can wait in line for a long time:
 # this run does not hold up other pull requests. It runs on main, every week, on demand,
-# and on a pull request that changes this file, to try it before it is merged.
+# and on a pull request that changes this file or the libraries, to try it before it is merged.
 on:
   push:
     branches: [main]
   pull_request:
-    paths: [.github/workflows/mac.yml]
+    paths: [.github/workflows/mac.yml, pyproject.toml, tests/check_languages.py]
   schedule:
     - cron: "17 4 * * 1"
   workflow_dispatch:
@@ -38,3 +38,19 @@ jobs:
         run: python -m py_compile book2audio.py
       - name: Test
         run: python -m pytest -q -rs tests
+
+  # The libraries are not pinned: an install takes the latest ones, and one of them can break a language.
+  # This installs them as a new user would, and turns a sentence into sounds in each language of Kokoro.
+  # No voice model is downloaded. The libraries only install on Apple Silicon.
+  languages:
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install uv
+        run: pip install uv
+      - name: Read a sentence in each language
+        run: uv run --no-project --python 3.12 --with-requirements book2audio.py python tests/check_languages.py

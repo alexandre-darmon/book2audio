@@ -71,7 +71,7 @@ book2audio --voice-samples
 
 French is the language tested most. English and the others use the same models and the same code, but have had less listening.
 
-Pocket TTS and Kyutai TTS install themselves in a separate environment the first time you pick them. Voxtral 4-bit is a 2.5 GB download (8 GB for the full size) and its licence is non-commercial (CC BY-NC 4.0): fine for listening to your own books, not for selling audio.
+Pocket TTS and Kyutai TTS install themselves in a separate environment the first time you pick them. Japanese downloads a dictionary the first time (about 50 MB, 250 MB on the disk). Voxtral 4-bit is a 2.5 GB download (8 GB for the full size) and its licence is non-commercial (CC BY-NC 4.0): fine for listening to your own books, not for selling audio.
 
 **Compare models.** The "Compare models" button reads the same one-minute passage with each model and shows, for each, the audio to listen to and its measured speed on your Mac. From the terminal: `book2audio book.epub --compare`.
 

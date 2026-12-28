@@ -212,6 +212,18 @@ def test_split_paragraph_cuts_a_single_over_long_word_and_loses_nothing():
     assert "".join(chunks) == word
 
 
+def test_split_paragraph_in_japanese_and_chinese_keeps_all_text_in_short_passages():
+    """Kokoro drops what goes past 510 sounds in a passage, about 125 Chinese characters."""
+    for sentence in ("吾輩は猫である。名前はまだ無い。「どこで生れたか、とんと見当がつかぬ。」", "很久以前，在一个小村子里住着一位老人！他每天早上都去河边打水。"):
+        chunks = b.split_paragraph(sentence * 20)
+        assert "".join(chunks) == sentence * 20
+        assert all(len(c) <= b.CJK_MAX_CHARS for c in chunks)
+        assert all(c[-1] in "。！」" for c in chunks), chunks          # whole sentences
+    assert "".join(b.split_paragraph("字" * 250)) == "字" * 250        # no punctuation at all
+    french = "Il écrivit 中文 sur la page, " * 8                       # one foreign word changes nothing
+    assert b.split_paragraph(french) == [french.strip()]
+
+
 def test_abbreviations_and_initials_are_not_sentence_ends():
     # cut "M." from "Dupont" and the voice pauses after "Monsieur"
     assert b.split_paragraph("M. Dupont arriva. Il dit bonjour.", 20) == ["M. Dupont arriva.", "Il dit bonjour."]
