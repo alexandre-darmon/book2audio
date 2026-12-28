@@ -128,8 +128,13 @@ def test_a_title_ending_in_a_question_gets_no_extra_period():
     assert b.build_script(b.Chapter("Le départ :", ["Oui."]), True)[0] == ("Le départ.", b.PAUSE_TITLE)
 
 
-@pytest.mark.parametrize("title, said, lang", [("II", "Deux.", "fr"), ("XIV.", "Quatorze.", "fr"), ("IV", "4.", "en"),
-                                               ("I", "Un.", "fr"), ("Ivan", "Ivan.", "fr")])
+@pytest.mark.parametrize("title, said, lang", [("II", "Chapitre deux.", "fr"), ("XIV.", "Chapitre quatorze.", "fr"), ("IV", "4.", "en"),
+                                               ("I", "Chapitre un.", "fr"), ("Ivan", "Ivan.", "fr"),
+                                               ("8", "Chapitre huit.", "fr"), ("Huit", "Chapitre huit.", "fr"),
+                                               ("— 21 —", "Chapitre vingt et un.", "fr"), ("VINGT-DEUX", "Chapitre vingt-deux.", "fr"),
+                                               ("Chapitre 8", "Chapitre 8.", "fr"), ("Huit jours", "Huit jours.", "fr"),
+                                               ("I. Le départ", "Un. Le départ.", "fr"), ("1793", "1793.", "fr"),
+                                               ("8", "8.", "en")])
 def test_a_title_in_roman_figures_is_said_as_a_number(title, said, lang):
     assert b.build_script(b.Chapter(title, ["Texte."]), True, lang)[0] == (said, b.PAUSE_TITLE)
 
@@ -419,7 +424,7 @@ def test_more_numbers_said_in_words(written, said):
     assert b.prepare_text(written) == said
 
 
-@pytest.mark.parametrize("title, said", [("DIX", "Dix."), ("C", "C."), ("M.", "M."), ("MIX", "Mix."), ("— Chapitre 3 —", "Chapitre 3.")])
+@pytest.mark.parametrize("title, said", [("DIX", "Chapitre dix."), ("C", "C."), ("M.", "M."), ("MIX", "Mix."), ("— Chapitre 3 —", "Chapitre 3.")])
 def test_word_titles_are_not_taken_for_numbers(title, said):
     assert b.build_script(b.Chapter(title, ["Texte."]), True)[0] == (said, b.PAUSE_TITLE)
 

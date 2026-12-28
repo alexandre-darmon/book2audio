@@ -2103,8 +2103,22 @@ def build_script(chapter: Chapter, read_title: bool, language: str = "fr", plain
 DIALOGUE_TURN = re.compile(r"(?<=[.!?…»”])\s+[—–]\s+(?=[«“\"A-ZÀ-Ý¡¿])")
 
 
+def _bare_number(title: str) -> int | None:
+    """8 for a title that is nothing but "8", "VIII." or "Huit". A year ("1793") is a title of its own."""
+    bare = title.strip(" .:\u00a0—–-")
+    if re.fullmatch(r"[1-9]\d?", bare):
+        return int(bare)
+    if re.fullmatch(r"[IVXL]{2,}|[IVX]", bare):
+        return roman(bare)
+    word = re.sub(r"[\s-]+", " ", bare).lower()
+    return next((n for n in range(1, 100) if fr_number(n).replace("-", " ") == word), None)
+
+
 def spoken_title(title: str, language: str = "fr") -> str:
-    """A title that is only a number in roman figures ("II") is said as a number."""
+    """A title that is only a number in roman figures ("II") is said as a number, after "Chapitre" in French:
+    alone, "Huit." is too short for Voxtral, which lost its last letter 1 time in 4 or added words (bench/FIDELITE.md)."""
+    if language.startswith("fr") and (n := _bare_number(title)) is not None:
+        return f"Chapitre {fr_number(n)}"
     def say(part: str) -> str:
         bare = part.strip().strip(".:")
         n = roman(bare) if re.fullmatch(r"[IVXL]{2,}|[IVX]", bare) else None    # not "DIX", "C" or "M."

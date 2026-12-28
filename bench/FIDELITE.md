@@ -7,6 +7,7 @@ Mesures du 27 décembre 2026, Voxtral 4-bit (`fr_female`), MacBook Pro M6, 32 Go
 | Défaut | Fréquence | Contrôle | Décision |
 |---|---|---|---|
 | **Paroles inventées** autour d'un passage très court (« Quatre. » devient 9 s de charabia) | 1 sur 2 364 passages du livre, mais **2,2 % des titres d'un seul mot** | durée du passage : gratuit | **relu, 5 lectures** |
+| « t » final avalé : « Huit. » entendu « hui » | **23 % des « Huit. » seuls** | aucun : la durée est normale | **« Chapitre huit. »** |
 | Petit mot avalé ou remplacé (« Très possible » devient « Possible ») | 5,5 pour 1 000 passages, sans doute plus | Whisper seulement | rien |
 | Petit son ajouté ou déformé (« Eh bien » devient « Ah bien ») | 5,1 pour 1 000 passages | Whisper seulement | rien |
 | Phrase sautée ou répétée, fin coupée net | aucune trouvée sur 2 364 passages | | rien |
@@ -35,7 +36,7 @@ Sur 60 passages abîmés exprès :
 
 Le taux de mots avalés est donc un minimum : le vrai est plutôt autour de 9 pour 1 000. **Un mot répété passe presque inaperçu : son taux n'est pas connu.** Une phrase entière répétée allongerait le passage de plusieurs secondes ; aucun cas n'a été vu en comparant les durées des 12 lectures.
 
-Les mots isolés d'une syllabe (« Un. », « Deux. », « Quand ? ») sont trop courts pour que Whisper tranche. Seuls quatre titres ont été écoutés : le reste repose sur les transcriptions et les durées.
+Les mots isolés d'une syllabe (« Un. », « Deux. », « Quand ? ») sont trop courts pour que Whisper tranche. Seuls quelques titres ont été écoutés : le reste repose sur les transcriptions et les durées.
 
 ## Les contrôles gratuits
 
@@ -90,7 +91,21 @@ Simulation sur 240 lectures de 8 titres (`fidelite_relectures.py`), « trop long
 | 2e plus courte de 5 | 0,0 % | 3,4 % |
 | **médiane de 5** | **0,1 %** | **0,2 %** |
 
-### Vérification
+### « Chapitre huit » plutôt que « Huit »
+
+À l'écoute, « Huit. » restait mal prononcé : le « t » manquait. Une mesure du souffle final le confirme, 13 fois sur 57. Témoins : 0 « t » détecté sur 152 « Un. », « Deux. », « Trois. », et 56 sur 58 « Sept. ». Un texte aussi court est mal lu par Voxtral ; un mot devant suffit :
+
+| Texte | « t » de « huit » | Titres trop longs (1 à 20) |
+|---|---|---|
+| « Huit. » | 44 sur 57 | 14 sur 640 |
+| « Huit ! » | 10 sur 12 | 4 sur 240 |
+| **« Chapitre huit. »** | **12 sur 12** | **0 sur 240** |
+
+En français, un titre qui n'est qu'un nombre de 1 à 99 (« 8 », « VIII », « Huit ») est donc lu « Chapitre huit ». Par la chaîne de l'application, de I à XXX : 150 lectures, aucune trop longue, aucune relue, « t » final présent 30 fois sur 30. Le titre affiché et les fichiers ne changent pas. Les autres langues, non mesurées, sont lues comme avant. La relecture reste utile pour les autres passages très courts.
+
+Les tableaux plus haut décrivent les titres lus seuls, avant ce changement.
+
+### Vérification de la relecture
 
 Avec la même graine qu'avant le changement :
 
@@ -110,4 +125,4 @@ Avec la même graine qu'avant le changement :
 $PY bench/fidelite_lire.py --travail /tmp/f --graines 1 2 3 --lot auto
 ```
 
-Puis, dans l'ordre : `fidelite_transcrire.py` (avec `W`), `fidelite_comparer.py`, `fidelite_juger.py` (avec `W`), `fidelite_gratuit.py`. `fidelite_defauts.py` (avec `W`) fabrique les passages abîmés, `fidelite_fragiles.py` relit les titres, `fidelite_pieges.py` essaie les textes pièges, `fidelite_relectures.py` compare les façons de relire. Un tirage prend environ 3 minutes à lire et une à transcrire. La liste des défauts confirmés est dans [resultats/fidelite-defauts-confirmes.json](resultats/fidelite-defauts-confirmes.json).
+Puis, dans l'ordre : `fidelite_transcrire.py` (avec `W`), `fidelite_comparer.py`, `fidelite_juger.py` (avec `W`), `fidelite_gratuit.py`. `fidelite_defauts.py` (avec `W`) fabrique les passages abîmés, `fidelite_fragiles.py` relit les titres, `fidelite_pieges.py` essaie les textes pièges, `fidelite_relectures.py` compare les façons de relire, `fidelite_titres.py` les façons d'écrire un titre. Un tirage prend environ 3 minutes à lire et une à transcrire. La liste des défauts confirmés est dans [resultats/fidelite-defauts-confirmes.json](resultats/fidelite-defauts-confirmes.json).

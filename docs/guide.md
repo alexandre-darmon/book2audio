@@ -132,6 +132,7 @@ The book is read as written. A few things are said the way a narrator would say 
 
 - Abbreviations: "M." becomes "Monsieur", "Mme" becomes "Madame", "etc." becomes "et cetera".
 - Roman numerals and ordinals: "Chapitre XII", "Louis XIV", "XIXe siècle", "1er", "3e".
+- In French, a chapter titled only with a number ("8", "VIII", "Huit") is announced as "Chapitre huit": alone, the word is too short to be read well.
 - Clock times: "7 h 12".
 - Numbers with units and large numbers: "3 000", "25 %", "12 km", "1,5 kg", "10 000 €", "IIIe République", "Me", "vol.".
 - Dialogue dashes are not pronounced, each new speaker gets the pause of a new paragraph, and a dash inside a sentence becomes a short breath.
