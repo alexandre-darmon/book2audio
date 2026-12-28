@@ -98,6 +98,7 @@ L'extrait court n'a que 13 passages : il ne remplit pas un lot de 16, d'où une 
 - Cet écart reste dans la variation naturelle du modèle. Entre deux lectures un par un, la durée totale change de 2,1 % et celle d'un passage de 32 % au plus ; par lots de 4 à 8, de 1 % et de 22 % au plus.
 - Sur les trois chapitres lus par l'application, la durée totale change de 0,2 %. Les plus grands écarts par passage sont sur des répliques d'un mot (« Quand ? » : 0,32 s contre 0,48 s) et sur un passage que la lecture actuelle dit anormalement lentement.
 - Aucune fin de passage coupée, aucun débit anormal, aucun passage sauté.
+- Les mots sautés, répétés ou inventés ont été mesurés à part : voir [FIDELITE.md](FIDELITE.md).
 - **L'écoute reste à faire** : les mesures ne disent pas tout. Les fichiers sont dans `bench/ecoute/` (non commités) : `1-actuel-un-par-un` et `2-nouveau-par-lots` pour le 4-bit, `3-…` et `4-…` pour la version complète.
 
 ## Mémoire et swap

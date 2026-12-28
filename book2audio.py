@@ -1865,6 +1865,7 @@ class ReadAhead:
         self.at = 0                                  # the passage asked for
         self.ready: dict[int, object] = {}           # read before its turn; None: to be read again on its own
         self.rows: list[dict] = []                   # being read now
+        self.again = 0                               # came out far too long for their text, and read a second time
         if hasattr(synth, "passages_at_once"):
             self._give_back()                        # what MLX keeps from the last chapter is not in use
         self.size = synth.passages_at_once() if hasattr(synth, "passages_at_once") else 1
@@ -1886,6 +1887,9 @@ class ReadAhead:
 
     def __exit__(self, *_) -> None:
         self._stop()
+        if self.again:
+            REPORT.log(f"   {self.again} passage{'s' if self.again > 1 else ''} came out far too long for the text, "
+                       "with words that are not in it: read again")
         if hasattr(self.synth, "passages_at_once"):
             self.synth.reading_size, self.synth.swap_seen = 0, self.swap
 
@@ -1906,7 +1910,33 @@ class ReadAhead:
         self.at += 1
         if self.size <= 1:
             self._watch_memory()
-        return audio if audio is not None and len(audio) else say_safely(self.synth, self.texts[i])
+        if audio is None or not len(audio):
+            audio = say_safely(self.synth, self.texts[i])
+        return self._second_try(self.texts[i], audio)
+
+    def _second_try(self, text: str, audio):
+        """Voxtral sometimes invents words, mostly around a very short passage: "Quatre." became nine seconds of
+        made-up speech. Such a passage is read again SECOND_TRIES times and the reading of middle length is kept: "Trois."
+        goes wrong one time in ten, and the shortest reading is often clipped. Any other passage is given back untouched."""
+        if "voxtral" not in str(getattr(self.synth, "model_id", "")).lower() or not too_long(text, audio, self.synth.sample_rate):
+            return audio
+        self.again += 1
+        others = []
+        dice = _dice()
+        try:
+            for _ in range(SECOND_TRIES):
+                REPORT.check_stop()
+                other = self.synth.say(text)
+                if other is not None and len(other):
+                    others.append(other)
+        except (Stopped, KeyboardInterrupt, SystemExit):
+            raise
+        except Exception:                            # what was read is still there
+            pass
+        finally:
+            _dice(dice)                              # the passages after this one are read as if nothing had happened
+        middle = sorted(others, key=len)[(len(others) - 1) // 2] if others else audio
+        return middle if len(middle) < len(audio) else audio
 
     def chars_ahead(self) -> int:
         """Text already read, or partly read, but not given back yet: without it the pace looks too slow."""
@@ -2032,6 +2062,30 @@ class ReadAhead:
                 mx.clear_cache()
 
 
+SECOND_TRIES = 5                 # too long again: 4% of the titles with one more reading, 0.1% with the middle one of 5
+
+
+def too_long(text: str, audio, rate: int) -> bool:
+    """Did the voice say more than the text? Two seconds, plus one for every 7 characters: it says 10 to 18 a second.
+    Measured on 2,364 passages of a book: none was flagged by mistake (bench/FIDELITE.md). A figure is said in several words."""
+    if audio is None or not rate:
+        return False
+    return len(audio) / rate > 2.0 + (len(text) + 7 * sum(c.isdigit() for c in text)) / 7
+
+
+def _dice(put_back: int | None = None) -> int | None:
+    """Where MLX is in its random numbers, or put it back there. Its state is the seed itself, in two halves."""
+    try:
+        import mlx.core as mx
+        if put_back is not None:
+            mx.random.seed(put_back)
+            return None
+        high, low = mx.random.state[0].tolist()
+        return high << 32 | low
+    except Exception:
+        return None
+
+
 CHARS_PER_FRAME = 1.4            # Voxtral makes 12.5 frames a second and says about 17 characters
 
 
@@ -2063,8 +2117,22 @@ def build_script(chapter: Chapter, read_title: bool, language: str = "fr", plain
 DIALOGUE_TURN = re.compile(r"(?<=[.!?…»”])\s+[—–]\s+(?=[«“\"A-ZÀ-Ý¡¿])")
 
 
+def _bare_number(title: str) -> int | None:
+    """8 for a title that is nothing but "8", "VIII." or "Huit". A year ("1793") is a title of its own."""
+    bare = title.strip(" .:\u00a0—–-")
+    if re.fullmatch(r"[1-9]\d?", bare):
+        return int(bare)
+    if re.fullmatch(r"[IVXL]{2,}|[IVX]", bare):
+        return roman(bare)
+    word = re.sub(r"[\s-]+", " ", bare).lower()
+    return next((n for n in range(1, 100) if fr_number(n).replace("-", " ") == word), None)
+
+
 def spoken_title(title: str, language: str = "fr") -> str:
-    """A title that is only a number in roman figures ("II") is said as a number."""
+    """A title that is only a number in roman figures ("II") is said as a number, after "Chapitre" in French:
+    alone, "Huit." is too short for Voxtral, which lost its last letter 1 time in 4 or added words (bench/FIDELITE.md)."""
+    if language.startswith("fr") and (n := _bare_number(title)) is not None:
+        return f"Chapitre {fr_number(n)}"
     def say(part: str) -> str:
         bare = part.strip().strip(".:")
         n = roman(bare) if re.fullmatch(r"[IVXL]{2,}|[IVX]", bare) else None    # not "DIX", "C" or "M."
