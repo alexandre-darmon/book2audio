@@ -143,6 +143,39 @@ The book is read as written. A few things are said the way a narrator would say 
 
 `--plain` turns all of this off.
 
+## Names
+
+Novels are full of invented or foreign names, and a voice guesses how to say them. Under a book, open **Pronunciation**:
+
+- The names of the book are listed, most frequent first. A word counts as a name when it has a capital inside sentences at least three times, and is not mostly an ordinary word of the book. Up to 80 are shown; add any other name or word below the list.
+- Press play to hear a name in a sentence of the book, with the chosen voice. This works when nothing else is being read.
+- Write the name the way it sounds: "Loque" for "Locke". Enter saves it and plays it. Empty the box to go back to the name as written.
+
+Only the voice changes. The correction is applied to each passage just before it is read; the text of the book, the names of the files and the chapter titles of the `.m4b` stay as they are. Whole words only: "Locke" does not touch "Lockes", but it does cover "Locke-là", "d'Erreth-Akbe" and "LOCKE". Capitals count: a correction for "Rose" leaves "une rose" alone. The longest name wins: "Locke Lamora" before "Locke". Without corrections, a book is read exactly as before.
+
+**Kept with the book.** Corrections are saved at once in `.pronunciation.json`, a hidden file of the book's folder. When you open another book of the same series (or of the same author, since many ebooks do not name their series), the page offers the corrections made for the names it contains. Nothing is reused until you click **Reuse them**.
+
+**A correction made when chapters are already read** never sends a book to the Trash:
+
+- The finished chapters are kept. Those that say the name the old way are marked "old pronunciation", and stay unticked. **Read them again** ticks them; you can also tick only some.
+- Only the ticked ones are read again. The old version of a chapter stays in place until the new one is ready, then goes to the Trash, and the `.m4b` is rebuilt.
+- The chapters not read yet use the correction.
+- A chapter stopped in the middle goes on where it was, unless the name was already read in it: then that chapter alone starts again.
+- A book being read keeps the corrections it started with. The next time it starts, the new ones apply.
+
+Choosing another voice still reads the whole book again, with the corrections.
+
+In the terminal:
+
+```bash
+book2audio book.epub --names                      # the names of the book, and how they are said
+book2audio book.epub --say "Locke=Loque" --say "Sabetha=Sabéta"   # corrects, then reads; "Locke=" goes back
+book2audio book.epub --say-series                 # reuses the corrections of the other volumes
+book2audio book.epub --say-again                  # also reads again the finished chapters concerned
+```
+
+Add `--names` to `--say` or `--say-series` to save the corrections without reading the book.
+
 ## PDF files
 
 A PDF has no paragraphs and no chapters, only lines placed on pages. book2audio puts the book back together before reading it:
@@ -166,7 +199,7 @@ book2audio book.epub --chapters 4-38 --iphone   # run it again to resume
 book2audio book.pdf --list              # a PDF works the same way
 ```
 
-Options: `--model kokoro|voxtral|voxtral-4bit|pocket|kyutai|<hugging face id>`, `--voice`, `--lang fr|en|en-gb`, `--speed 1.1`, `--format mp3`, `--no-titles`, `--no-m4b`, `--min-chars 500`, `-o <folder>`.
+Options: `--model kokoro|voxtral|voxtral-4bit|pocket|kyutai|<hugging face id>`, `--voice`, `--lang fr|en|en-gb`, `--speed 1.1`, `--format mp3`, `--no-titles`, `--no-m4b`, `--names`, `--say "Name=Sound"`, `--say-series`, `--say-again`, `--min-chars 500`, `-o <folder>`.
 
 ## Tests
 
